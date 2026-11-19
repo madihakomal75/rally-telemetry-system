@@ -1,0 +1,7 @@
+﻿sf,duty_cycle,violation_detection_delay_s,false_violations,leaderboard_max_staleness_s,packets_sent,packets_dropped
+7,0.01,5.663,0,,42,24
+7,0.0,2.517,0,,230,65
+9,0.01,18.548,0,,20,1
+9,0.0,2.832,0,,249,9
+12,0.01,,0,,3,0
+12,0.0,2.617,0,,132,0

@@ -6,7 +6,7 @@ import {
   OnModuleInit,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository } from 'typeorm';
+import { QueryFailedError, Repository } from 'typeorm';
 import { performance } from 'node:perf_hooks';
 import { TelemetryPacketDto } from './telemetry-packet.dto';
 import { TelemetryEntity } from './entities/telemetry.entity';
@@ -15,6 +15,8 @@ import { LatestVehicleTelemetryDto, TelemetryHistoryPointDto } from './dto/telem
 
 const BATCH_SIZE = 100;
 const FLUSH_INTERVAL_MS = 500;
+const MAX_RETRY_DELAY_MS = 5_000;
+const MAX_PENDING_QUEUE = 10_000;
 
 export interface TelemetryHistoryOptions {
   startTime?: Date;
@@ -28,6 +30,9 @@ export class TelemetryService implements OnModuleInit, OnModuleDestroy {
   private pending: TelemetryEntity[] = [];
   private flushTimer?: NodeJS.Timeout;
   private flushInProgress: Promise<void> | null = null;
+  private inFlightBatchSize = 0;
+  private retryDelayMs = FLUSH_INTERVAL_MS;
+  private nextRetryAt = 0;
 
   constructor(
     @InjectRepository(TelemetryEntity)
@@ -49,6 +54,13 @@ export class TelemetryService implements OnModuleInit, OnModuleDestroy {
         error instanceof Error ? error.stack : String(error),
       );
     });
+
+    if (this.pending.length + this.inFlightBatchSize >= MAX_PENDING_QUEUE) {
+      this.logger.warn(
+        `Telemetry persistence queue reached its ${MAX_PENDING_QUEUE}-packet limit; dropping PostgreSQL persistence for ${packet.vehicleId}`,
+      );
+      return;
+    }
 
     const telemetry = this.telemetryRepository.create({
       vehicleId: packet.vehicleId,
@@ -136,18 +148,22 @@ export class TelemetryService implements OnModuleInit, OnModuleDestroy {
     ]);
   }
 
-  async flushPending(): Promise<void> {
+  async flushPending(force = false): Promise<void> {
     if (this.flushInProgress) {
       await this.flushInProgress;
       return;
     }
     if (this.pending.length === 0) return;
+    if (!force && Date.now() < this.nextRetryAt) return;
 
     const batch = this.pending.splice(0, BATCH_SIZE);
     const startedAt = performance.now();
+    this.inFlightBatchSize = batch.length;
     this.flushInProgress = this.telemetryRepository
       .insert(batch)
       .then(() => {
+        this.retryDelayMs = FLUSH_INTERVAL_MS;
+        this.nextRetryAt = 0;
         const elapsedMs = performance.now() - startedAt;
         this.logger.log(
           `PostgreSQL inserted ${batch.length} telemetry packets in ${elapsedMs.toFixed(1)} ms`,
@@ -155,12 +171,28 @@ export class TelemetryService implements OnModuleInit, OnModuleDestroy {
       })
       .catch((error: unknown) => {
         this.pending = [...batch, ...this.pending];
+        const retryInMs = this.retryDelayMs;
+        this.nextRetryAt = Date.now() + retryInMs;
+        this.retryDelayMs = Math.min(retryInMs * 2, MAX_RETRY_DELAY_MS);
+
+        const driverError =
+          error instanceof QueryFailedError ? error.driverError : undefined;
+        const driverCode =
+          driverError &&
+          typeof driverError === 'object' &&
+          'code' in driverError
+            ? String(driverError.code)
+            : 'unknown';
+        const errorMessage =
+          error instanceof Error ? error.message : String(error);
+
         this.logger.error(
-          `PostgreSQL batch insert failed after ${(performance.now() - startedAt).toFixed(1)} ms; requeued ${batch.length} packets`,
-          error instanceof Error ? error.stack : String(error),
+          `PostgreSQL batch insert failed after ${(performance.now() - startedAt).toFixed(1)} ms; requeued ${batch.length} packets; driver code=${driverCode}; message=${errorMessage}; retry in ${retryInMs} ms`,
+          error instanceof Error ? error.stack : undefined,
         );
       })
       .finally(() => {
+        this.inFlightBatchSize = 0;
         this.flushInProgress = null;
       });
 
@@ -169,6 +201,6 @@ export class TelemetryService implements OnModuleInit, OnModuleDestroy {
 
   async onModuleDestroy(): Promise<void> {
     if (this.flushTimer) clearInterval(this.flushTimer);
-    await this.flushPending();
+    await this.flushPending(true);
   }
 }

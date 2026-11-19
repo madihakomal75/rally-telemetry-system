@@ -5,9 +5,26 @@ import './RaceDashboard.css';
 import { useTelemetryStream, TelemetryData } from '../services/telemetrySocket';
 import { Activity, Signal, Gauge, Navigation, WifiOff, Radio, Zap } from 'lucide-react';
 
+const AIRTIME_MAP: Record<number, number> = {
+  7: 0.05658,
+  9: 0.18534,
+  12: 1.482752,
+};
+
+const getStaleThresholdMs = (): number => {
+  const envSf = Number(process.env.REACT_APP_LORA_SF);
+  const sf = [7, 9, 12].includes(envSf) ? envSf : 9;
+  const airtimeSec = AIRTIME_MAP[sf] || AIRTIME_MAP[9];
+  const dutyCycle = 0.01;
+  const minIntervalSec = airtimeSec / dutyCycle;
+  return minIntervalSec * 2 * 1000;
+};
+
+const STALE_THRESHOLD_MS = getStaleThresholdMs();
+
 const isVehicleActive = (vehicle: TelemetryData, now: number): boolean => {
   const ageMs = now - vehicle.timestamp;
-  return ageMs >= 0 && ageMs <= 5000;
+  return ageMs >= 0 && ageMs <= STALE_THRESHOLD_MS;
 };
 
 export const RaceDashboard: React.FC = () => {

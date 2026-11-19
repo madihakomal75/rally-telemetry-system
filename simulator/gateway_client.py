@@ -14,6 +14,10 @@ class NestJSGatewayClient:
             reconnection_delay=2
         )
         self.is_connected = False
+        self.geofence_violations = []
+        self.leaderboard_update_count = 0
+        self.last_leaderboard_update_at = None
+        self.max_leaderboard_staleness_seconds = None
         self._register_events()
 
     def _register_events(self):
@@ -21,6 +25,7 @@ class NestJSGatewayClient:
         async def connect():
             self.is_connected = True
             print(f"\033[92m[GATEWAY CONNECTED]\033[0m Linked to NestJS Socket.io server at {self.server_url}")
+            await self.sio.emit("telemetry:stream")
 
         @self.sio.event
         async def disconnect():
@@ -29,8 +34,18 @@ class NestJSGatewayClient:
 
         @self.sio.on("telemetry:update")
         async def on_broadcast(data):
-            # Optional listener to verify bidirectional loopback
             pass
+
+        @self.sio.on("geofence:violation")
+        async def on_geofence_violation(data):
+            self.geofence_violations.append(data)
+            print(f"[EVENT] geofence:violation {data}", flush=True)
+
+        @self.sio.on("leaderboard:update")
+        async def on_leaderboard_update(data):
+            self.leaderboard_update_count += 1
+            self.last_leaderboard_update_at = asyncio.get_running_loop().time()
+            print(f"[EVENT] leaderboard:update entries={len(data)}", flush=True)
 
     async def start(self):
         """Establishes connection to the NestJS backend."""

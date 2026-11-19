@@ -1,0 +1,64 @@
+# Rally Telemetry System
+
+## Virtual checkpoints (simulation-only)
+
+The leaderboard derives virtual start, midpoint, and finish checkpoints from
+the active track centerline at fractions 0, 0.5, and 1.0. A vehicle crosses a
+checkpoint when it is within a 50 m app-side radius. These checkpoints are
+generated for simulation and are not persisted as track checkpoint records.
+
+## Assumptions
+
+- The default penalty is 1 second per second off-track. This is assumed, not
+  from regulations; `PENALTY_SEC_PER_SEC_OFF` can override it.
+- The simulator applies independent Gaussian coordinate noise with
+  `sigma = 0.00004` degrees to latitude and longitude (about 4 m around the
+  current route latitude).
+- Geofence corridor width defaults to 50 m unless the imported track provides
+  `corridor_width_meters`.
+- A 1% duty cycle is an EU-oriented simulation assumption, not a verified
+  regulatory claim. The simulator enforces a per-vehicle minimum send interval
+  of airtime divided by duty cycle. `--duty-cycle 0` disables the interval;
+  transport latency remains airtime plus jitter and excludes the duty-cycle gap.
+- By default, packet loss is `1 - PDR` from the simulator's spreading-factor
+  distance tables, using the Haversine distance to the nearest assumed gateway.
+  Gateways are placed along the route centerline at 5 km spacing by default.
+  `--drop-rate` replaces that model; the two loss sources are not compounded.
+  Distances below 650 m assume PDR 1.0, and distances beyond the table's last
+  breakpoint assume PDR 0. Gateway placement is an assumption, not a real
+  deployment; `--gateway-lat` and `--gateway-lon` together override it with one
+  gateway.
+- The optional `offtrack` scenario offsets CAR_102 from 15 seconds through,
+  but not including, 105 seconds of simulator wall-clock time.
+
+## Run the demo
+
+Start PostgreSQL and Redis first, and make sure track ID 1 is loaded in the
+database. In the first PowerShell terminal, from the repository root, create a
+local backend environment file if needed, configure its database settings, and
+start the backend:
+
+```powershell
+if (-not (Test-Path backend\.env)) { Copy-Item backend\.env.example backend\.env }
+Set-Location backend
+npm install # first run only
+npm run start:dev
+```
+
+In a second terminal, from the repository root, run three cars for five
+minutes with SF7, a 1% duty cycle, and the CAR_102 off-track scenario:
+
+```powershell
+Set-Location simulator
+python main.py --vehicles 3 --sf 7 --duty-cycle 0.01 --scenario offtrack --duration 300 --stage-length-m 6000 --stagger-s 10
+```
+
+In a third terminal, start the dashboard:
+
+```powershell
+Set-Location frontend
+npm install # first run only
+npm start
+```
+
+Open the dashboard at <http://localhost:3001>.

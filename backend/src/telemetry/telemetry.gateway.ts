@@ -10,7 +10,10 @@ import {
   WsException,
 } from '@nestjs/websockets';
 import { Server, Socket } from 'socket.io';
+import { GeofenceService } from '../geofence/geofence.service';
+import { LeaderboardService } from '../leaderboard/leaderboard.service';
 import { TelemetryPacketDto } from './telemetry-packet.dto';
+import { PenaltyService } from './penalty.service';
 import { TelemetryService } from './telemetry.service';
 
 const TELEMETRY_STREAM_ROOM = 'telemetry:stream';
@@ -23,7 +26,12 @@ export class TelemetryGateway implements OnGatewayConnection, OnGatewayDisconnec
   @WebSocketServer()
   server!: Server;
 
-  constructor(private readonly telemetryService: TelemetryService) {}
+  constructor(
+    private readonly telemetryService: TelemetryService,
+    private readonly geofenceService: GeofenceService,
+    private readonly penaltyService: PenaltyService,
+    private readonly leaderboardService: LeaderboardService,
+  ) {}
 
   handleConnection(client: Socket): void {
     this.logger.log(`Client connected: ${client.id}`);
@@ -76,8 +84,55 @@ export class TelemetryGateway implements OnGatewayConnection, OnGatewayDisconnec
           : Date.parse(packet.timestamp),
     };
 
+    const isOnTrack = await this.geofenceService.isVehicleOnTrack(
+      1,
+      packet.latitude,
+      packet.longitude,
+    );
+    const penaltyEvent = this.penaltyService.processPoint(
+      packet.vehicleId,
+      normalizedPacket.timestamp,
+      isOnTrack,
+    );
     this.logger.log(`Received packet from ${packet.vehicleId}`);
     this.telemetryService.ingest(normalizedPacket);
-    this.server.to(TELEMETRY_STREAM_ROOM).emit('telemetry:update', normalizedPacket);
+    if (penaltyEvent) {
+      this.server
+        .to(TELEMETRY_STREAM_ROOM)
+        .emit(penaltyEvent.event, penaltyEvent.payload);
+    }
+    this.server.to(TELEMETRY_STREAM_ROOM).emit('telemetry:update', {
+      ...normalizedPacket,
+      is_on_track: isOnTrack,
+    });
+    this.publishLeaderboardUpdate(
+      packet.vehicleId,
+      normalizedPacket.timestamp,
+      packet.latitude,
+      packet.longitude,
+    );
+  }
+
+  private publishLeaderboardUpdate(
+    vehicleId: string,
+    timestamp: number,
+    latitude: number,
+    longitude: number,
+  ): void {
+    void this.leaderboardService
+      .processPoint(vehicleId, timestamp, latitude, longitude)
+      .then((leaderboard) => {
+        if (leaderboard) {
+          this.server
+            .to(TELEMETRY_STREAM_ROOM)
+            .emit('leaderboard:update', leaderboard);
+        }
+      })
+      .catch((error: unknown) => {
+        this.logger.error(
+          `Leaderboard update failed for ${vehicleId}`,
+          error instanceof Error ? error.stack : String(error),
+        );
+      });
   }
 }

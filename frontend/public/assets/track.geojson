@@ -1,0 +1,45 @@
+{
+  "type": "FeatureCollection",
+  "features": [
+    {
+      "type": "Feature",
+      "properties": {
+        "track_name": "Cholistan Desert Rally Circuit",
+        "description": "Off-road remote desert tracking loop with no cellular coverage"
+      },
+      "geometry": {
+        "type": "LineString",
+        "coordinates": [
+          [71.3320, 28.1833],
+          [71.3450, 28.1900],
+          [71.3600, 28.1850],
+          [71.3500, 28.1700],
+          [71.3350, 28.1650],
+          [71.3320, 28.1833]
+        ]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": {
+        "checkpoint_id": "CP-01",
+        "name": "Derawar Fort Start/Finish"
+      },
+      "geometry": {
+        "type": "Point",
+        "coordinates": [71.3320, 28.1833]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": {
+        "checkpoint_id": "CP-02",
+        "name": "Remote Dune Checkpoint"
+      },
+      "geometry": {
+        "type": "Point",
+        "coordinates": [71.3600, 28.1850]
+      }
+    }
+  ]
+}

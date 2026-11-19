@@ -3,10 +3,12 @@ dist/
 build/
 backend/dist/
 frontend/dist/
+*.tsbuildinfo
 
 # Python cache
 __pycache__/
 *.pyc
+simulator/venv/
 
 # Node modules
 node_modules/

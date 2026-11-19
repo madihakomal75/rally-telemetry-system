@@ -1,7 +1,7 @@
 import math
 import time
 import json
-from typing import Dict, Any, List, Tuple
+from typing import Dict, Any, List, Optional, Tuple
 from shapely.geometry import shape, LineString, Point
 from pydantic import BaseModel, Field
 
@@ -20,31 +20,53 @@ class SimulatedVehicle:
         vehicle_id: str,
         track_geojson_path: str,
         base_speed_kmh: float = 60.0,
-        update_interval_sec: float = 1.0
+        update_interval_sec: float = 1.0,
+        stage_length_m: Optional[float] = None,
     ):
         self.vehicle_id = vehicle_id
         self.base_speed_kmh = base_speed_kmh
         self.update_interval_sec = update_interval_sec
         self.distance_traveled_m = 0.0
         
-        # Load and convert GeoJSON to Shapely LineString
-        self.line = self._load_track(track_geojson_path)
+        # Load and convert GeoJSON to Shapely LineString + corridor width
+        self.line, self.corridor_width_m = self._load_track(track_geojson_path)
         self.total_length_m = self._calculate_haversine_length(self.line)
+        if stage_length_m is not None and (
+            not math.isfinite(stage_length_m) or stage_length_m <= 0
+        ):
+            raise ValueError("stage_length_m must be finite and greater than 0")
+        self.stage_length_m = min(
+            stage_length_m if stage_length_m is not None else self.total_length_m,
+            self.total_length_m,
+        )
 
-    def _load_track(self, geojson_path: str) -> LineString:
-        with open(geojson_path, "r") as f:
+    def _load_track(self, geojson_path: str) -> Tuple[LineString, float]:
+        with open(geojson_path, "r", encoding="utf-8") as f:
             data = json.load(f)
         
-        # Handle FeatureCollection or single Feature
-        geom = data["geometry"] if "geometry" in data else data["features"][0]["geometry"]
+        # Handle FeatureCollection or single Feature safely
+        if "geometry" in data:
+            feature = data
+        else:
+            # Find first LineString or MultiLineString feature
+            feature = next(
+                (feat for feat in data.get("features", []) 
+                 if feat.get("geometry", {}).get("type") in ("LineString", "MultiLineString")),
+                data["features"][0]
+            )
+            
+        geom = feature["geometry"]
+        props = feature.get("properties") or {}
+        # Read corridor_width_meters with default fallback of 50.0 meters
+        corridor_width = float(props.get("corridor_width_meters", 50.0))
+        
         parsed_geom = shape(geom)
         
         if parsed_geom.geom_type == "LineString":
-            return parsed_geom
+            return parsed_geom, corridor_width
         elif parsed_geom.geom_type == "MultiLineString":
-            # Merge MultiLineString into single sequence
             coords = [coord for line in parsed_geom.geoms for coord in line.coords]
-            return LineString(coords)
+            return LineString(coords), corridor_width
         else:
             raise ValueError(f"Unsupported geometry type: {parsed_geom.geom_type}")
 
@@ -80,7 +102,6 @@ class SimulatedVehicle:
         y = math.cos(lat1) * math.sin(lat2) - math.sin(lat1) * math.cos(lat2) * math.cos(dlon)
         initial_bearing = math.atan2(x, y)
         
-        # Convert from radians (-pi, pi) to compass degrees (0, 360)
         compass_bearing = (math.degrees(initial_bearing) + 360) % 360
         return round(compass_bearing, 2)
 
@@ -89,35 +110,39 @@ class SimulatedVehicle:
         target_point = self.line.interpolate(progress_ratio, normalized=True)
         lon = target_point.x
         lat = target_point.y
-        # Default altitude if 3D coordinate exists, otherwise fallback
         alt = target_point.z if target_point.has_z else 150.0
         return lon, lat, alt
 
-    def step(self) -> TelemetryFrame:
+    def step(self, elapsed_seconds: Optional[float] = None) -> TelemetryFrame:
         """Advances vehicle position by one tick and returns updated telemetry frame."""
-        # Calculate current fractional progress (0.0 to 1.0)
-        progress = (self.distance_traveled_m % self.total_length_m) / self.total_length_m
-        
-        # Current position
+        if elapsed_seconds is None:
+            elapsed_seconds = self.update_interval_sec
+        progress = min(self.distance_traveled_m, self.stage_length_m) / self.total_length_m
         lon, lat, alt = self._interpolate_position(progress)
         
-        # Lookahead position to calculate heading and turn curvature
-        lookahead_progress = ((self.distance_traveled_m + 5.0) % self.total_length_m) / self.total_length_m
+        lookahead_progress = (
+            min(self.distance_traveled_m + 5.0, self.stage_length_m)
+            / self.total_length_m
+        )
         next_lon, next_lat, _ = self._interpolate_position(lookahead_progress)
         
-        # Compute heading
         heading = self._calculate_bearing((lon, lat), (next_lon, next_lat))
         
-        # Dynamic Speed Modifiers (simulates slowing down on turns)
         bearing_delta = abs(heading - self._calculate_bearing((next_lon, next_lat), 
-                        self._interpolate_position(((self.distance_traveled_m + 10.0) % self.total_length_m) / self.total_length_m)[:2]))
+                        self._interpolate_position(
+                            min(self.distance_traveled_m + 10.0, self.stage_length_m)
+                            / self.total_length_m
+                        )[:2]))
         speed_factor = max(0.5, 1.0 - (bearing_delta / 180.0))
         current_speed_kmh = self.base_speed_kmh * speed_factor
         
-        # Advance distance for the next step (Speed in m/s = km/h / 3.6)
-        distance_step = (current_speed_kmh / 3.6) * self.update_interval_sec
-        self.distance_traveled_m += distance_step
-        
+        if self.distance_traveled_m < self.stage_length_m:
+            distance_step = (current_speed_kmh / 3.6) * elapsed_seconds
+            self.distance_traveled_m = min(
+                self.distance_traveled_m + distance_step,
+                self.stage_length_m,
+            )
+
         return TelemetryFrame(
             vehicle_id=self.vehicle_id,
             latitude=round(lat, 6),

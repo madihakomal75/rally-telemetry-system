@@ -1,0 +1,225 @@
+import asyncio
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from shapely.geometry import LineString
+
+from main import (
+    SimulationStats,
+    interpolate_route_position,
+    nearest_gateway_distance_m,
+    parse_args,
+    place_gateways,
+    run_vehicle_simulation,
+    should_drive_off_track,
+)
+from lora_constraints import calculate_airtime
+from vehicle import SimulatedVehicle
+
+
+class TestOffTrackScenario(unittest.TestCase):
+    def test_scenario_is_opt_in_and_targets_only_selected_car(self):
+        self.assertFalse(should_drive_off_track("normal", "CAR_102", 15, "CAR_102"))
+        self.assertFalse(should_drive_off_track("offtrack", "CAR_101", 15, "CAR_102"))
+        self.assertTrue(should_drive_off_track("offtrack", "CAR_102", 15, "CAR_102"))
+
+    def test_off_track_window_uses_90_seconds_of_wall_clock(self):
+        self.assertFalse(should_drive_off_track("offtrack", "CAR_102", 14.99, "CAR_102"))
+        self.assertTrue(should_drive_off_track("offtrack", "CAR_102", 15, "CAR_102"))
+        self.assertTrue(should_drive_off_track("offtrack", "CAR_102", 104.99, "CAR_102"))
+        self.assertFalse(should_drive_off_track("offtrack", "CAR_102", 105, "CAR_102"))
+
+    def test_scenario_flag_defaults_to_normal_and_can_be_enabled(self):
+        with patch.object(sys, "argv", ["main.py"]):
+            self.assertEqual(parse_args().scenario, "normal")
+        with patch.object(sys, "argv", ["main.py", "--scenario", "offtrack"]):
+            self.assertEqual(parse_args().scenario, "offtrack")
+
+    def test_duty_cycle_defaults_to_one_percent_and_zero_disables_it(self):
+        with patch.object(sys, "argv", ["main.py"]):
+            args = parse_args()
+            self.assertEqual(args.duty_cycle, 0.01)
+            self.assertEqual(args.stage_length_m, 6000)
+            self.assertEqual(args.stagger_s, 10)
+        with patch.object(sys, "argv", ["main.py", "--duty-cycle", "0"]):
+            self.assertEqual(parse_args().duty_cycle, 0)
+        with patch.object(
+            sys,
+            "argv",
+            ["main.py", "--stage-length-m", "4500", "--stagger-s", "3"],
+        ):
+            args = parse_args()
+            self.assertEqual(args.stage_length_m, 4500)
+            self.assertEqual(args.stagger_s, 3)
+
+    def test_pdr_cli_defaults_and_gateway_override(self):
+        with patch.dict(os.environ, {}, clear=True), patch.object(sys, "argv", ["main.py"]):
+            args = parse_args()
+        self.assertEqual(args.sf, 12)
+        self.assertIsNone(args.drop_rate)
+        self.assertIsNone(args.gateway_lat)
+        self.assertIsNone(args.gateway_lon)
+        self.assertEqual(args.gateway_spacing_km, 5)
+
+        with patch.object(
+            sys,
+            "argv",
+            [
+                "main.py",
+                "--drop-rate", "0.2",
+                "--gateway-lat", "24.9",
+                "--gateway-lon", "67.1",
+            ],
+        ):
+            args = parse_args()
+        self.assertEqual(args.drop_rate, 0.2)
+        self.assertEqual(args.gateway_lat, 24.9)
+        self.assertEqual(args.gateway_lon, 67.1)
+
+    def test_vehicle_between_route_gateways_is_within_half_spacing(self):
+        line = LineString([(67.0, 24.86), (67.02, 24.86)])
+        gateways = place_gateways(line, spacing_km=1)
+        halfway_between_gateways = interpolate_route_position(line, 500)
+
+        self.assertGreaterEqual(len(gateways), 2)
+        self.assertLessEqual(
+            nearest_gateway_distance_m(*halfway_between_gateways, gateways),
+            500.1,
+        )
+
+    def test_gateway_coordinates_must_be_paired_and_valid(self):
+        for cli_args in (
+            ["--gateway-lat", "24.9"],
+            ["--gateway-lon", "67.1"],
+            ["--gateway-lat", "91", "--gateway-lon", "67.1"],
+            ["--gateway-lat", "24.9", "--gateway-lon", "181"],
+        ):
+            with self.subTest(args=cli_args), patch.object(
+                sys, "argv", ["main.py", *cli_args]
+            ), self.assertRaises(SystemExit):
+                parse_args()
+
+    def test_drop_rate_must_be_between_zero_and_one(self):
+        with patch.object(sys, "argv", ["main.py", "--drop-rate", "1.1"]):
+            with self.assertRaises(SystemExit):
+                parse_args()
+
+    def test_stage_length_and_stagger_must_be_valid(self):
+        for cli_args in (
+            ["--stage-length-m", "0"],
+            ["--stage-length-m", "nan"],
+            ["--stagger-s", "-1"],
+            ["--stagger-s", "inf"],
+        ):
+            with self.subTest(args=cli_args), patch.object(
+                sys, "argv", ["main.py", *cli_args]
+            ), self.assertRaises(SystemExit):
+                parse_args()
+
+
+class TestVehicleStage(unittest.TestCase):
+    def test_vehicle_stops_at_stage_finish_without_wrapping(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            track_path = Path(temp_dir) / "short-track.geojson"
+            track_path.write_text(
+                json.dumps({
+                    "type": "Feature",
+                    "geometry": {
+                        "type": "LineString",
+                        "coordinates": [[67.0, 24.86], [67.02, 24.86]],
+                    },
+                    "properties": {},
+                }),
+                encoding="utf-8",
+            )
+            vehicle = SimulatedVehicle(
+                "CAR_101",
+                str(track_path),
+                base_speed_kmh=36,
+                stage_length_m=100,
+            )
+
+            vehicle.step(elapsed_seconds=20)
+            finish_frame = vehicle.step()
+            repeated_finish_frame = vehicle.step()
+
+            self.assertEqual(vehicle.distance_traveled_m, 100)
+            self.assertEqual(finish_frame.latitude, repeated_finish_frame.latitude)
+            self.assertEqual(finish_frame.longitude, repeated_finish_frame.longitude)
+            self.assertGreater(finish_frame.longitude, 67.0)
+
+
+class TestDutyCycle(unittest.TestCase):
+    def test_pdr_dropped_attempt_still_obeys_duty_cycle(self):
+        class FakeVehicle:
+            vehicle_id = "CAR_102"
+            distance_traveled_m = 0
+            stage_length_m = 100
+            update_interval_sec = 0.01
+
+            def step(self, elapsed_seconds=None):
+                return self
+
+            def model_dump(self):
+                return {
+                    "vehicle_id": self.vehicle_id,
+                    "latitude": 24.86,
+                    "longitude": 67.0,
+                    "altitude": 15,
+                    "speed_kmh": 60,
+                    "heading": 90,
+                    "timestamp": 1,
+                }
+
+        class FakeChannel:
+            sf = 12
+
+        class StopSimulation(Exception):
+            pass
+
+        sleep_delays = []
+
+        async def record_sleep(delay):
+            sleep_delays.append(delay)
+            if len(sleep_delays) == 2:
+                raise StopSimulation
+
+        with (
+            patch("main.asyncio.sleep", side_effect=record_sleep),
+            patch("main.calculate_packet_loss_probability", return_value=1.0),
+            patch("main.random.random", return_value=0.0),
+        ):
+            with self.assertRaises(StopSimulation):
+                asyncio.run(
+                    run_vehicle_simulation(
+                        FakeVehicle(),
+                        FakeChannel(),
+                        gateway=None,
+                        stats=SimulationStats(),
+                        drop_rate_override=None,
+                        min_delay=0,
+                        max_delay=0,
+                        start_delay=0,
+                        off_track_car="CAR_102",
+                        scenario="normal",
+                        duty_cycle=0.01,
+                        gateways=[(24.86, 67.0)],
+                        scenario_started_at=0,
+                    )
+                )
+
+        self.assertEqual(len(sleep_delays), 2)
+        self.assertEqual(sleep_delays[0], FakeVehicle.update_interval_sec)
+        self.assertGreater(
+            sleep_delays[1],
+            calculate_airtime(21, 12) / 0.01 - 1,
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
