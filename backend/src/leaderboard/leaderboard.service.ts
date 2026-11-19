@@ -6,6 +6,8 @@ import { PenaltyService } from '../telemetry/penalty.service';
 
 const TRACK_ID = 1;
 const CHECKPOINT_RADIUS_METERS = 50;
+const DEFAULT_MAX_SPEED_MPS = 40;
+const MAX_SPEED_TOLERANCE_FACTOR = 1.5;
 const LEADERBOARD_KEY = `leaderboard:track:${TRACK_ID}`;
 const LEADERBOARD_RESULTS_KEY = `${LEADERBOARD_KEY}:results`;
 
@@ -14,12 +16,18 @@ interface CheckpointRow {
   sequence: number;
   longitude: number;
   latitude: number;
+  progress_m: number;
+}
+
+interface ProgressRow {
+  progress_m: number;
 }
 
 interface RaceState {
   lastProcessedTimestamp: number;
   nextCheckpointIndex: number;
-  previousPoint: { latitude: number; longitude: number } | null;
+  previousProgressM: number | null;
+  previousProgressTimestamp: number | null;
   startedAt: number | null;
   finished: boolean;
 }
@@ -36,8 +44,10 @@ export interface LeaderboardEntry {
 @Injectable()
 export class LeaderboardService {
   private readonly races = new Map<string, RaceState>();
+  private readonly processingQueues = new Map<string, Promise<void>>();
   private checkpointsPromise?: Promise<CheckpointRow[]>;
   private readonly stageLengthM: number;
+  private readonly maxSpeedMps: number;
 
   constructor(
     @Inject(REDIS_CLIENT) private readonly redis: Redis,
@@ -48,6 +58,12 @@ export class LeaderboardService {
     if (!Number.isFinite(this.stageLengthM) || this.stageLengthM <= 0) {
       throw new Error('STAGE_LENGTH_M must be finite and greater than 0');
     }
+    this.maxSpeedMps = Number(
+      process.env.MAX_SPEED_MPS ?? DEFAULT_MAX_SPEED_MPS,
+    );
+    if (!Number.isFinite(this.maxSpeedMps) || this.maxSpeedMps <= 0) {
+      throw new Error('MAX_SPEED_MPS must be finite and greater than 0');
+    }
   }
 
   async processPoint(
@@ -56,13 +72,39 @@ export class LeaderboardService {
     latitude: number,
     longitude: number,
   ): Promise<LeaderboardEntry[] | null> {
-    const checkpoints = await this.getCheckpoints();
+    const previous = this.processingQueues.get(vehicleId) ?? Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = previous.then(() => current);
+    this.processingQueues.set(vehicleId, tail);
+
+    return previous
+      .then(() =>
+        this.processPointInOrder(vehicleId, timestamp, latitude, longitude),
+      )
+      .finally(() => {
+        release();
+        if (this.processingQueues.get(vehicleId) === tail) {
+          this.processingQueues.delete(vehicleId);
+        }
+      });
+  }
+
+  private async processPointInOrder(
+    vehicleId: string,
+    timestamp: number,
+    latitude: number,
+    longitude: number,
+  ): Promise<LeaderboardEntry[] | null> {
     let race = this.races.get(vehicleId);
     if (!race) {
       race = {
         lastProcessedTimestamp: Number.NEGATIVE_INFINITY,
         nextCheckpointIndex: 0,
-        previousPoint: null,
+        previousProgressM: null,
+        previousProgressTimestamp: null,
         startedAt: null,
         finished: false,
       };
@@ -72,20 +114,46 @@ export class LeaderboardService {
     if (timestamp <= race.lastProcessedTimestamp || race.finished) return null;
     race.lastProcessedTimestamp = timestamp;
 
+    const [checkpoints, currentProgressM] = await Promise.all([
+      this.getCheckpoints(),
+      this.getProgressMeters(latitude, longitude),
+    ]);
     const checkpoint = checkpoints[race.nextCheckpointIndex];
-    if (
-      !checkpoint ||
-      !this.segmentPassesCheckpoint(
-        race.previousPoint,
-        { latitude, longitude },
-        checkpoint,
-      )
-    ) {
-      race.previousPoint = { latitude, longitude };
-      return null;
-    }
+    if (!checkpoint) return null;
 
-    race.previousPoint = { latitude, longitude };
+    const previousProgressM = race.previousProgressM;
+    const progressDeltaM =
+      previousProgressM === null ? null : currentProgressM - previousProgressM;
+    const progressDeltaSeconds =
+      race.previousProgressTimestamp === null
+        ? null
+        : (timestamp - race.previousProgressTimestamp) / 1000;
+    const maximumProgressJumpM =
+      progressDeltaSeconds === null
+        ? 0
+        : progressDeltaSeconds * this.maxSpeedMps * MAX_SPEED_TOLERANCE_FACTOR;
+    const progressJumpIsSane =
+      previousProgressM === null ||
+      (progressDeltaSeconds !== null &&
+        progressDeltaSeconds > 0 &&
+        progressDeltaM !== null &&
+        progressDeltaM >= 0 &&
+        progressDeltaM <= maximumProgressJumpM);
+    const crossedByProgress =
+      previousProgressM !== null &&
+      progressJumpIsSane &&
+      previousProgressM < checkpoint.progress_m &&
+      checkpoint.progress_m <= currentProgressM;
+    const withinRadius = this.pointIsWithinCheckpointRadius(
+      { latitude, longitude },
+      checkpoint,
+    );
+
+    if (!progressJumpIsSane && !withinRadius) return null;
+    race.previousProgressM = currentProgressM;
+    race.previousProgressTimestamp = timestamp;
+    if (!crossedByProgress && !withinRadius) return null;
+
     const checkpointIndex = race.nextCheckpointIndex;
     if (checkpointIndex === 0) {
       race.startedAt = timestamp;
@@ -113,11 +181,7 @@ export class LeaderboardService {
         vehicleId,
         JSON.stringify(result),
       );
-      await this.redis.zadd(
-        LEADERBOARD_KEY,
-        checkpointsCompleted,
-        vehicleId,
-      );
+      await this.redis.zadd(LEADERBOARD_KEY, checkpointsCompleted, vehicleId);
     } catch (error) {
       throw error;
     }
@@ -176,6 +240,10 @@ export class LeaderboardService {
                 LEAST(
                   $2::double precision,
                   ST_Length(track.centerline::geography, false)
+                ) AS stage_length_m,
+                LEAST(
+                  $2::double precision,
+                  ST_Length(track.centerline::geography, false)
                 ) / NULLIF(
                   ST_Length(track.centerline::geography, false),
                   0
@@ -197,7 +265,8 @@ export class LeaderboardService {
                   track_stage.centerline,
                   track_stage.stage_fraction * checkpoint.fraction
                 )
-              ) AS latitude
+              ) AS latitude,
+              track_stage.stage_length_m * checkpoint.fraction AS progress_m
             FROM track_stage
             CROSS JOIN (
               VALUES
@@ -217,8 +286,10 @@ export class LeaderboardService {
           }
           if (
             checkpoints.some(
-              ({ latitude, longitude }) =>
-                !Number.isFinite(latitude) || !Number.isFinite(longitude),
+              ({ latitude, longitude, progress_m }) =>
+                !Number.isFinite(latitude) ||
+                !Number.isFinite(longitude) ||
+                !Number.isFinite(progress_m),
             )
           ) {
             throw new Error(
@@ -235,39 +306,64 @@ export class LeaderboardService {
     return this.checkpointsPromise;
   }
 
-  private segmentPassesCheckpoint(
-    previousPoint: { latitude: number; longitude: number } | null,
+  private async getProgressMeters(
+    latitude: number,
+    longitude: number,
+  ): Promise<number> {
+    const rows = await this.dataSource.query<ProgressRow[]>(
+      `
+        WITH track_stage AS (
+          SELECT
+            track.centerline,
+            LEAST(
+              $2::double precision,
+              ST_Length(track.centerline::geography, false)
+            ) AS stage_length_m,
+            LEAST(
+              $2::double precision,
+              ST_Length(track.centerline::geography, false)
+            ) / NULLIF(
+              ST_Length(track.centerline::geography, false),
+              0
+            ) AS stage_fraction
+          FROM tracks AS track
+          WHERE track.id = $1 AND track.centerline IS NOT NULL
+        ),
+        stage_line AS (
+          SELECT
+            ST_LineSubstring(centerline, 0, stage_fraction) AS centerline,
+            stage_length_m
+          FROM track_stage
+        )
+        SELECT
+          ST_LineLocatePoint(
+            stage_line.centerline,
+            ST_SetSRID(ST_MakePoint($3, $4), 4326)
+          ) * stage_line.stage_length_m AS progress_m
+        FROM stage_line
+      `,
+      [TRACK_ID, this.stageLengthM, longitude, latitude],
+    );
+    const progressM = Number(rows[0]?.progress_m);
+    if (!Number.isFinite(progressM) || progressM < 0) {
+      throw new Error(`Unable to project telemetry onto track ${TRACK_ID}`);
+    }
+    return progressM;
+  }
+
+  private pointIsWithinCheckpointRadius(
     currentPoint: { latitude: number; longitude: number },
     checkpoint: CheckpointRow,
   ): boolean {
     const earthRadiusMeters = 6_371_000;
     const radians = (degrees: number) => (degrees * Math.PI) / 180;
     const longitudeScale = Math.cos(radians(checkpoint.latitude));
-    const project = (point: { latitude: number; longitude: number }) => ({
-      x:
-        earthRadiusMeters *
-        longitudeScale *
-        radians(point.longitude - checkpoint.longitude),
-      y: earthRadiusMeters * radians(point.latitude - checkpoint.latitude),
-    });
-    const end = project(currentPoint);
-    const start = project(previousPoint ?? currentPoint);
-    const segmentX = end.x - start.x;
-    const segmentY = end.y - start.y;
-    const segmentLengthSquared = segmentX ** 2 + segmentY ** 2;
-    const projection =
-      segmentLengthSquared === 0
-        ? 0
-        : Math.max(
-            0,
-            Math.min(
-              1,
-              -(start.x * segmentX + start.y * segmentY) /
-                segmentLengthSquared,
-            ),
-          );
-    const nearestX = start.x + projection * segmentX;
-    const nearestY = start.y + projection * segmentY;
-    return Math.hypot(nearestX, nearestY) <= CHECKPOINT_RADIUS_METERS;
+    const x =
+      earthRadiusMeters *
+      longitudeScale *
+      radians(currentPoint.longitude - checkpoint.longitude);
+    const y =
+      earthRadiusMeters * radians(currentPoint.latitude - checkpoint.latitude);
+    return Math.hypot(x, y) <= CHECKPOINT_RADIUS_METERS;
   }
 }

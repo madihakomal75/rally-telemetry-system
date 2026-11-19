@@ -10,41 +10,80 @@ describe('LeaderboardService', () => {
   let results: Map<string, string>;
   let getPenaltySeconds: jest.Mock;
   let query: jest.Mock;
+  let progressByPosition: Map<string, number>;
   let originalStageLengthM: string | undefined;
+  let originalMaxSpeedMps: string | undefined;
 
-  const start = { checkpoint_id: 'START', sequence: 0, longitude: 67, latitude: 24 };
+  const start = {
+    checkpoint_id: 'START',
+    sequence: 0,
+    longitude: 67,
+    latitude: 24,
+    progress_m: 0,
+  };
   const midpoint = {
     checkpoint_id: 'MIDPOINT',
     sequence: 1,
     longitude: 67.1,
     latitude: 24.1,
+    progress_m: 3000,
   };
   const finish = {
     checkpoint_id: 'FINISH',
     sequence: 2,
     longitude: 67.2,
     latitude: 24.2,
+    progress_m: 6000,
+  };
+  const positionKey = (latitude: number, longitude: number) =>
+    `${latitude},${longitude}`;
+  const pointWithProgress = (
+    progressM: number,
+    latitude: number,
+    longitude: number,
+  ) => {
+    progressByPosition.set(positionKey(latitude, longitude), progressM);
+    return { latitude, longitude };
   };
 
   beforeEach(async () => {
     originalStageLengthM = process.env.STAGE_LENGTH_M;
+    originalMaxSpeedMps = process.env.MAX_SPEED_MPS;
     process.env.STAGE_LENGTH_M = '6000';
+    process.env.MAX_SPEED_MPS = '40';
     scores = new Map();
     results = new Map();
+    progressByPosition = new Map([
+      [positionKey(start.latitude, start.longitude), start.progress_m],
+      [positionKey(midpoint.latitude, midpoint.longitude), midpoint.progress_m],
+      [positionKey(finish.latitude, finish.longitude), finish.progress_m],
+    ]);
     getPenaltySeconds = jest.fn().mockReturnValue(0);
-    query = jest.fn().mockResolvedValue([start, midpoint, finish]);
+    query = jest
+      .fn()
+      .mockImplementation((sql: string, parameters: number[]) => {
+        if (sql.includes('ST_LineLocatePoint')) {
+          const [, , longitude, latitude] = parameters;
+          return Promise.resolve([
+            {
+              progress_m: progressByPosition.get(
+                positionKey(latitude, longitude),
+              ),
+            },
+          ]);
+        }
+        return Promise.resolve([start, midpoint, finish]);
+      });
 
     const redis = {
       hset: jest.fn(async (_key: string, vehicleId: string, value: string) => {
         results.set(vehicleId, value);
         return 1;
       }),
-      zadd: jest.fn(
-        async (_key: string, score: number, vehicleId: string) => {
-          scores.set(vehicleId, score);
-          return 1;
-        },
-      ),
+      zadd: jest.fn(async (_key: string, score: number, vehicleId: string) => {
+        scores.set(vehicleId, score);
+        return 1;
+      }),
       zrange: jest.fn(async () =>
         [...scores.entries()]
           .sort(([vehicleA, scoreA], [vehicleB, scoreB]) =>
@@ -54,8 +93,9 @@ describe('LeaderboardService', () => {
           )
           .flatMap(([vehicleId, score]) => [vehicleId, String(score)]),
       ),
-      hget: jest.fn(async (_key: string, vehicleId: string) =>
-        results.get(vehicleId) ?? null,
+      hget: jest.fn(
+        async (_key: string, vehicleId: string) =>
+          results.get(vehicleId) ?? null,
       ),
     };
     const module: TestingModule = await Test.createTestingModule({
@@ -81,6 +121,11 @@ describe('LeaderboardService', () => {
       delete process.env.STAGE_LENGTH_M;
     } else {
       process.env.STAGE_LENGTH_M = originalStageLengthM;
+    }
+    if (originalMaxSpeedMps === undefined) {
+      delete process.env.MAX_SPEED_MPS;
+    } else {
+      process.env.MAX_SPEED_MPS = originalMaxSpeedMps;
     }
   });
 
@@ -132,6 +177,20 @@ describe('LeaderboardService', () => {
         'track_stage.stage_fraction * checkpoint.fraction',
       ),
       [1, 6000],
+    );
+  });
+
+  it('projects each point onto the configured stage line', async () => {
+    await service.processPoint(
+      'CAR_101',
+      1_000,
+      start.latitude,
+      start.longitude,
+    );
+
+    expect(query).toHaveBeenCalledWith(
+      expect.stringContaining('ST_LineLocatePoint'),
+      [1, 6000, start.longitude, start.latitude],
     );
   });
 
@@ -201,25 +260,41 @@ describe('LeaderboardService', () => {
     });
   });
 
-  it('detects a checkpoint crossed between two points outside its radius', async () => {
+  it('crosses a curved-route checkpoint across an 18.5-second packet gap', async () => {
     await service.processPoint(
       'CAR_101',
       1_000,
       start.latitude,
       start.longitude,
     );
+    const early = pointWithProgress(1500, 25, 68);
     await service.processPoint(
       'CAR_101',
-      2_000,
+      26_000,
+      early.latitude,
+      early.longitude,
+    );
+    const before = pointWithProgress(
+      2800,
       midpoint.latitude - 0.002,
       midpoint.longitude - 0.002,
     );
-
+    await service.processPoint(
+      'CAR_101',
+      48_000,
+      before.latitude,
+      before.longitude,
+    );
+    const after = pointWithProgress(
+      3200,
+      midpoint.latitude + 0.002,
+      midpoint.longitude - 0.002,
+    );
     const ranking = await service.processPoint(
       'CAR_101',
-      3_000,
-      midpoint.latitude + 0.002,
-      midpoint.longitude + 0.002,
+      66_500,
+      after.latitude,
+      after.longitude,
     );
 
     expect(ranking?.[0]).toMatchObject({
@@ -228,28 +303,141 @@ describe('LeaderboardService', () => {
     });
   });
 
+  it('accepts a midpoint crossing after a 148-second packet gap', async () => {
+    await service.processPoint(
+      'CAR_101',
+      1_000,
+      start.latitude,
+      start.longitude,
+    );
+    const midpointAfterGap = pointWithProgress(3200, 25.1, 68.1);
+    const ranking = await service.processPoint(
+      'CAR_101',
+      149_000,
+      midpointAfterGap.latitude,
+      midpointAfterGap.longitude,
+    );
+
+    expect(ranking?.[0].checkpointsCompleted).toBe(2);
+  });
+
+  it('rejects a 3 km progress jump in one second without radius confirmation', async () => {
+    await service.processPoint(
+      'CAR_101',
+      1_000,
+      start.latitude,
+      start.longitude,
+    );
+    const impossibleJump = pointWithProgress(3000, 25.1, 68.1);
+    await service.processPoint(
+      'CAR_101',
+      2_000,
+      impossibleJump.latitude,
+      impossibleJump.longitude,
+    );
+
+    expect(await service.getLeaderboard()).toEqual([
+      expect.objectContaining({
+        vehicleId: 'CAR_101',
+        checkpointsCompleted: 1,
+      }),
+    ]);
+  });
+
+  it('ignores stale packets and does not count a midpoint crossing twice', async () => {
+    await service.processPoint(
+      'CAR_101',
+      1_000,
+      start.latitude,
+      start.longitude,
+    );
+    const intermediate = pointWithProgress(1500, 25, 68);
+    await service.processPoint(
+      'CAR_101',
+      26_000,
+      intermediate.latitude,
+      intermediate.longitude,
+    );
+    const before = pointWithProgress(2800, 25, 68);
+    await service.processPoint(
+      'CAR_101',
+      48_000,
+      before.latitude,
+      before.longitude,
+    );
+    const after = pointWithProgress(3200, 25.1, 68.1);
+    const finishPoint = pointWithProgress(
+      6000,
+      finish.latitude,
+      finish.longitude,
+    );
+    const [crossed, stale] = await Promise.all([
+      service.processPoint('CAR_101', 66_500, after.latitude, after.longitude),
+      service.processPoint(
+        'CAR_101',
+        66_400,
+        finishPoint.latitude,
+        finishPoint.longitude,
+      ),
+    ]);
+
+    expect(crossed?.[0].checkpointsCompleted).toBe(2);
+    expect(stale).toBeNull();
+    const beforeDuplicate = await service.getLeaderboard();
+    const duplicate = pointWithProgress(3200, 25.2, 68.2);
+    await service.processPoint(
+      'CAR_101',
+      67_000,
+      duplicate.latitude,
+      duplicate.longitude,
+    );
+    expect(await service.getLeaderboard()).toEqual(beforeDuplicate);
+  });
+
   it('ignores out-of-order and duplicate checkpoint packets after a finish', async () => {
     await finishRace('CAR_101', 1_000, 101_000);
     const before = await service.getLeaderboard();
 
-    await service.processPoint('CAR_101', 100_999, start.latitude, start.longitude);
-    await service.processPoint('CAR_101', 101_000, finish.latitude, finish.longitude);
+    await service.processPoint(
+      'CAR_101',
+      100_999,
+      start.latitude,
+      start.longitude,
+    );
+    await service.processPoint(
+      'CAR_101',
+      101_000,
+      finish.latitude,
+      finish.longitude,
+    );
 
     expect(await service.getLeaderboard()).toEqual(before);
   });
 
-  it('waits for checkpoints in order across a skipped point', async () => {
-    await service.processPoint('CAR_101', 1_000, start.latitude, start.longitude);
-    const midpointCrossed = await service.processPoint(
+  it('uses the radius fallback for an implausible progress jump', async () => {
+    await service.processPoint(
+      'CAR_101',
+      1_000,
+      start.latitude,
+      start.longitude,
+    );
+    const before = pointWithProgress(1000, 25, 68);
+    await service.processPoint(
       'CAR_101',
       2_000,
-      finish.latitude,
-      finish.longitude,
+      before.latitude,
+      before.longitude,
+    );
+    const midpointCrossed = await service.processPoint(
+      'CAR_101',
+      3_000,
+      midpoint.latitude,
+      midpoint.longitude,
     );
     expect(midpointCrossed?.[0].checkpointsCompleted).toBe(2);
     const ranking = await service.processPoint(
       'CAR_101',
-      3_000,
+      4_000,
       finish.latitude,
       finish.longitude,
     );

@@ -3,9 +3,11 @@
 ## Virtual checkpoints (simulation-only)
 
 The leaderboard derives virtual start, midpoint, and finish checkpoints from
-the active track centerline at fractions 0, 0.5, and 1.0. A vehicle crosses a
-checkpoint when it is within a 50 m app-side radius. These checkpoints are
-generated for simulation and are not persisted as track checkpoint records.
+the active track centerline at fractions 0, 0.5, and 1.0. Checkpoint crossing
+uses projected route progress with a time-scaled jump bound; a 50 m point-radius
+check is the fallback. `MAX_SPEED_MPS` configures the bound's base speed
+(default 40 m/s, multiplied by 1.5). These checkpoints are generated for
+simulation and are not persisted as track checkpoint records.
 
 ## Assumptions
 
