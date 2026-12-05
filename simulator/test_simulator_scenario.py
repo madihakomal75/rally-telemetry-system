@@ -12,12 +12,14 @@ from unittest.mock import patch
 from shapely.geometry import LineString
 
 from collision import CollisionRegistry
+from gateway_client import NestJSGatewayClient
 from main import (
     SimulationStats,
     interpolate_route_position,
     nearest_gateway_distance_m,
     parse_args,
     place_gateways,
+    report_channel_stats,
     reporting_interval_for,
     run_vehicle_simulation,
     should_drive_off_track,
@@ -186,6 +188,80 @@ class TestCollisionWiring(unittest.TestCase):
         self.assertEqual(stats.dropped, 0)
         self.assertEqual(stats.sent, 0)
         stats.assert_all_packets_resolved()
+
+    def test_channel_stats_include_per_vehicle_radio_and_outcome_values(self):
+        class FakeVehicle:
+            vehicle_id = "CAR_101"
+
+        class FakeGateway:
+            is_connected = True
+            payload = None
+
+            async def emit_channel_stats(self, payload):
+                self.payload = payload
+                stop_event.set()
+                return True
+
+        async def run_report():
+            nonlocal stop_event
+            stop_event = asyncio.Event()
+            gateway = FakeGateway()
+            stats = SimulationStats()
+            stats.register_vehicle("CAR_101")
+            stats.record_transmission("CAR_101", 0.5, 100.0)
+            stats.record_outcome("sent", vehicle_id="CAR_101")
+            stats.record_outcome("dropped", vehicle_id="CAR_101")
+            await report_channel_stats(
+                gateway,
+                stats,
+                [FakeVehicle()],
+                sf=9,
+                duty_cycle=0.01,
+                access="jitter",
+                collisions_enabled=True,
+                stop_event=stop_event,
+                interval_s=0,
+            )
+            return gateway.payload
+
+        stop_event = None
+        payload = asyncio.run(run_report())
+        self.assertEqual(payload["access"], "jitter")
+        self.assertTrue(payload["collisionsEnabled"])
+        self.assertEqual(
+            payload["vehicles"],
+            [{
+                "vehicleId": "CAR_101",
+                "sf": 9,
+                "airtimeMs": 500.0,
+                "dutyCycle": 0.01,
+                "nextTxInS": 0.0,
+                "sent": 1,
+                "dropped": 1,
+                "collided": 0,
+                "notSent": 0,
+            }],
+        )
+
+    def test_gateway_client_emits_channel_stats_only_when_connected(self):
+        class FakeSocket:
+            emitted = None
+
+            async def emit(self, event, payload):
+                self.emitted = (event, payload)
+
+        async def verify():
+            client = NestJSGatewayClient()
+            socket = FakeSocket()
+            client.sio = socket
+            payload = {"access": "none", "collisionsEnabled": False, "vehicles": []}
+
+            self.assertFalse(await client.emit_channel_stats(payload))
+            client.is_connected = True
+            self.assertTrue(await client.emit_channel_stats(payload))
+            self.assertEqual(socket.emitted, ("channel:stats", payload))
+
+        asyncio.run(verify())
 
     def test_pdr_dropped_transmission_is_registered(self):
         class FakeVehicle:

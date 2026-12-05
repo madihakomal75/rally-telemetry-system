@@ -63,6 +63,31 @@
 * **Description:** Ingests GNSS coordinates, speed, and operational status from simulated radio link[cite: 1].
 * **Payload:**
   ```json
+
+#### Event: `channel:stats`
+* **Direction:** Simulator -> Backend -> clients subscribed to `telemetry:stream`.
+* **Description:** Publishes bounded, in-memory LoRa channel statistics. A socket must first submit telemetry and may publish no more than one stats event per second; additional events are silently dropped. This event is relayed only and is not persisted.
+* **Payload:**
+  ```json
+  {
+    "access": "random",
+    "collisionsEnabled": true,
+    "vehicles": [
+      {
+        "vehicleId": "CAR_101",
+        "sf": 12,
+        "airtimeMs": 1482.752,
+        "dutyCycle": 0.01,
+        "nextTxInS": 42.5,
+        "sent": 10,
+        "dropped": 1,
+        "collided": 2,
+        "notSent": 0
+      }
+    ]
+  }
+  ```
+* `access` is one of `random`, `slotted`, `jitter`, or `none`; `vehicles` contains 1–64 entries. Unknown fields are rejected, and identifiers, ranges, and counters are bounded.json
   {
     "vehicle_id": 1,
     "vehicle_number": "RACER-01",

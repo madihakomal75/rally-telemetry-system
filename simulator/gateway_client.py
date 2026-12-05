@@ -79,3 +79,10 @@ class NestJSGatewayClient:
 
         await self.sio.emit("telemetry:submit", formatted_payload)
         return True
+
+    async def emit_channel_stats(self, stats_payload: Dict[str, Any]) -> bool:
+        if not self.is_connected:
+            return False
+
+        await self.sio.emit("channel:stats", stats_payload)
+        return True

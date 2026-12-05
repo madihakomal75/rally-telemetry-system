@@ -12,16 +12,19 @@ import {
 import { Server, Socket } from 'socket.io';
 import { GeofenceService } from '../geofence/geofence.service';
 import { LeaderboardService } from '../leaderboard/leaderboard.service';
+import { ChannelStatsDto } from './channel-stats.dto';
 import { TelemetryPacketDto } from './telemetry-packet.dto';
 import { PenaltyService } from './penalty.service';
 import { TelemetryService } from './telemetry.service';
 
 const TELEMETRY_STREAM_ROOM = 'telemetry:stream';
 const TELEMETRY_INGESTOR_ROOM = 'telemetry:submit';
+const MAX_CHANNEL_STATS_BYTES = 16 * 1024;
 
 @WebSocketGateway({ cors: { origin: '*' } })
 export class TelemetryGateway implements OnGatewayConnection, OnGatewayDisconnect {
   private readonly logger = new Logger(TelemetryGateway.name);
+  private readonly lastChannelStatsAt = new Map<string, number>();
 
   @WebSocketServer()
   server!: Server;
@@ -38,6 +41,7 @@ export class TelemetryGateway implements OnGatewayConnection, OnGatewayDisconnec
   }
 
   handleDisconnect(client: Socket): void {
+    this.lastChannelStatsAt.delete(client.id);
     this.logger.log(`Client disconnected: ${client.id}`);
   }
 
@@ -45,6 +49,40 @@ export class TelemetryGateway implements OnGatewayConnection, OnGatewayDisconnec
   async subscribeToTelemetry(@ConnectedSocket() client: Socket): Promise<void> {
     await client.join(TELEMETRY_STREAM_ROOM);
     this.logger.log(`Client ${client.id} subscribed to ${TELEMETRY_STREAM_ROOM}`);
+  }
+
+  @UsePipes(
+    new ValidationPipe({
+      transform: true,
+      whitelist: true,
+      forbidNonWhitelisted: true,
+      exceptionFactory: (errors) =>
+        new WsException({
+          message: 'Invalid channel stats',
+          errors: errors.map((error) => ({
+            property: error.property,
+            constraints: error.constraints ? Object.values(error.constraints) : [],
+          })),
+        }),
+    }),
+  )
+  @SubscribeMessage('channel:stats')
+  handleChannelStats(
+    @ConnectedSocket() client: Socket,
+    @MessageBody() stats: ChannelStatsDto,
+  ): void {
+    if (!client.rooms.has(TELEMETRY_INGESTOR_ROOM)) return;
+
+    if (Buffer.byteLength(JSON.stringify(stats), 'utf8') > MAX_CHANNEL_STATS_BYTES) {
+      throw new WsException('Channel stats payload exceeds the size limit');
+    }
+
+    const now = Date.now();
+    const lastEmittedAt = this.lastChannelStatsAt.get(client.id);
+    if (lastEmittedAt !== undefined && now - lastEmittedAt < 1_000) return;
+
+    this.lastChannelStatsAt.set(client.id, now);
+    this.server.to(TELEMETRY_STREAM_ROOM).emit('channel:stats', stats);
   }
 
   @UsePipes(

@@ -50,18 +50,35 @@ class SimulationStats:
     not_sent: int = 0
     max_vehicle_gateway_distance_m: float = 0.0
     pending_outcomes: list[tuple[Transmission, str]] = field(default_factory=list)
+    vehicle_outcomes: dict[str, dict[str, int]] = field(default_factory=dict)
+    vehicle_airtime_seconds: dict[str, float] = field(default_factory=dict)
+    vehicle_last_transmission_at: dict[str, float] = field(default_factory=dict)
+
+    def register_vehicle(self, vehicle_id: str) -> None:
+        self.vehicle_outcomes.setdefault(
+            vehicle_id,
+            {"sent": 0, "dropped": 0, "collided": 0, "not_sent": 0},
+        )
+
+    def record_transmission(
+        self, vehicle_id: str, airtime_seconds: float, transmitted_at: float
+    ) -> None:
+        self.register_vehicle(vehicle_id)
+        self.vehicle_airtime_seconds[vehicle_id] = airtime_seconds
+        self.vehicle_last_transmission_at[vehicle_id] = transmitted_at
 
     def record_outcome(
         self,
         outcome: str,
         transmission: Transmission | None = None,
+        vehicle_id: str | None = None,
     ) -> None:
         if outcome not in ("sent", "dropped", "not_sent"):
             raise ValueError(f"Unsupported packet outcome: {outcome}")
         if transmission is not None and transmission.end_time > time.monotonic():
             self.pending_outcomes.append((transmission, outcome))
             return
-        self._finalize_outcome(outcome, transmission)
+        self._finalize_outcome(outcome, transmission, vehicle_id)
 
     def settle_pending(self, now: float | None = None) -> None:
         current_time = time.monotonic() if now is None else now
@@ -87,6 +104,7 @@ class SimulationStats:
         self,
         outcome: str,
         transmission: Transmission | None,
+        vehicle_id: str | None = None,
     ) -> None:
         terminal_outcome = (
             "collided"
@@ -94,6 +112,12 @@ class SimulationStats:
             else outcome
         )
         setattr(self, terminal_outcome, getattr(self, terminal_outcome) + 1)
+        resolved_vehicle_id = (
+            transmission.vehicle_id if transmission is not None else vehicle_id
+        )
+        if resolved_vehicle_id is not None:
+            self.register_vehicle(resolved_vehicle_id)
+            self.vehicle_outcomes[resolved_vehicle_id][terminal_outcome] += 1
 
     def assert_all_packets_resolved(self) -> None:
         terminal_count = self.sent + self.dropped + self.collided + self.not_sent
@@ -462,6 +486,7 @@ async def run_vehicle_simulation(
     if start_delay:
         await asyncio.sleep(start_delay)
     print(f"[START] {vehicle.vehicle_id} initialized (offset {vehicle.distance_traveled_m:.1f} m).")
+    stats.register_vehicle(vehicle.vehicle_id)
 
     loop = asyncio.get_running_loop()
     last_step_at = loop.time() - vehicle.update_interval_sec
@@ -534,6 +559,11 @@ async def run_vehicle_simulation(
         )
         last_airtime_seconds = calculate_airtime(len(payload), channel.sf)
         last_transmission_at = loop.time()
+        stats.record_transmission(
+            vehicle.vehicle_id,
+            last_airtime_seconds,
+            last_transmission_at,
+        )
         transmission = None
         if collision_registry is not None:
             transmission = collision_registry.register(
@@ -583,7 +613,7 @@ async def run_vehicle_simulation(
         outcome_recorded = False
         try:
             if random.random() < loss_probability:
-                stats.record_outcome("dropped", transmission)
+                stats.record_outcome("dropped", transmission, vehicle.vehicle_id)
                 outcome_recorded = True
                 print(
                     f"[DROP] {vehicle.vehicle_id}: loss probability {loss_probability:.1%} "
@@ -592,7 +622,7 @@ async def run_vehicle_simulation(
             else:
                 delivered, rx_bytes, metrics = await channel.transmit(payload)
                 if not delivered or rx_bytes is None:
-                    stats.record_outcome("dropped", transmission)
+                    stats.record_outcome("dropped", transmission, vehicle.vehicle_id)
                     outcome_recorded = True
                     print(
                         f"[DROP] {vehicle.vehicle_id}: packet lost on the simulated LoRa channel."
@@ -611,15 +641,15 @@ async def run_vehicle_simulation(
                         outcome = "sent" if emitted else "not_sent"
                     else:
                         outcome = "sent"
-                    stats.record_outcome(outcome, transmission)
+                    stats.record_outcome(outcome, transmission, vehicle.vehicle_id)
                     outcome_recorded = True
         except asyncio.CancelledError:
             if not outcome_recorded:
-                stats.record_outcome("not_sent", transmission)
+                stats.record_outcome("not_sent", transmission, vehicle.vehicle_id)
             raise
         except Exception:
             if not outcome_recorded:
-                stats.record_outcome("not_sent", transmission)
+                stats.record_outcome("not_sent", transmission, vehicle.vehicle_id)
             raise
 
         if at_finish:
@@ -651,6 +681,61 @@ async def report_status(
         )
         try:
             await asyncio.wait_for(stop_event.wait(), timeout=1.0)
+        except asyncio.TimeoutError:
+            pass
+
+
+async def report_channel_stats(
+    gateway: NestJSGatewayClient,
+    stats: SimulationStats,
+    vehicles: Sequence[SimulatedVehicle],
+    sf: int,
+    duty_cycle: float,
+    access: str,
+    collisions_enabled: bool,
+    stop_event: asyncio.Event,
+    interval_s: float = 2.0,
+) -> None:
+    loop = asyncio.get_running_loop()
+    while not stop_event.is_set():
+        now = loop.time()
+        stats.settle_pending(now)
+        vehicle_stats = []
+        for vehicle in vehicles:
+            counts = stats.vehicle_outcomes.setdefault(
+                vehicle.vehicle_id,
+                {"sent": 0, "dropped": 0, "collided": 0, "not_sent": 0},
+            )
+            airtime_seconds = stats.vehicle_airtime_seconds.get(vehicle.vehicle_id, 0.0)
+            last_transmission_at = stats.vehicle_last_transmission_at.get(vehicle.vehicle_id)
+            next_tx_in_s = (
+                calculate_duty_cycle_delay(
+                    airtime_seconds,
+                    duty_cycle,
+                    now - last_transmission_at,
+                )
+                if last_transmission_at is not None
+                else 0.0
+            )
+            vehicle_stats.append({
+                "vehicleId": vehicle.vehicle_id,
+                "sf": sf,
+                "airtimeMs": round(airtime_seconds * 1000, 3),
+                "dutyCycle": duty_cycle,
+                "nextTxInS": round(next_tx_in_s, 3),
+                "sent": counts["sent"],
+                "dropped": counts["dropped"],
+                "collided": counts["collided"],
+                "notSent": counts["not_sent"],
+            })
+
+        await gateway.emit_channel_stats({
+            "access": access,
+            "collisionsEnabled": collisions_enabled,
+            "vehicles": vehicle_stats,
+        })
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=interval_s)
         except asyncio.TimeoutError:
             pass
 
@@ -733,6 +818,7 @@ async def main(args: argparse.Namespace) -> None:
             update_interval_sec=1.0,
             stage_length_m=args.stage_length_m,
         )
+        stats.register_vehicle(vehicle.vehicle_id)
         # Small per-car speed offsets avoid synchronized motion.
         vehicle.base_speed_kmh *= random.uniform(0.97, 1.03)
         vehicles.append(vehicle)
@@ -797,6 +883,18 @@ async def main(args: argparse.Namespace) -> None:
         for index, vehicle in enumerate(vehicles)
     ]
     status_task = asyncio.create_task(report_status(gateway, stats, stop_event))
+    channel_stats_task = asyncio.create_task(
+        report_channel_stats(
+            gateway,
+            stats,
+            vehicles,
+            args.sf,
+            args.duty_cycle,
+            effective_access,
+            collision_registry is not None,
+            stop_event,
+        )
+    )
 
     print(
         f"[CONFIG] Vehicles: {args.vehicles} | Loss model: "
@@ -817,7 +915,13 @@ async def main(args: argparse.Namespace) -> None:
         for task in tasks:
             task.cancel()
         status_task.cancel()
-        await asyncio.gather(*tasks, status_task, return_exceptions=True)
+        channel_stats_task.cancel()
+        await asyncio.gather(
+            *tasks,
+            status_task,
+            channel_stats_task,
+            return_exceptions=True,
+        )
         await stats.drain_pending()
         await gateway.stop()
         write_validation_row(
