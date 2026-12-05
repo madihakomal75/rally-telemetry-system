@@ -6,6 +6,7 @@ import sys
 import tempfile
 import time
 import unittest
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
 
@@ -24,6 +25,7 @@ from main import (
     run_vehicle_simulation,
     should_drive_off_track,
     vehicle_start_offset,
+    write_realtime_run_row,
     write_validation_row,
 )
 from lora_constraints import calculate_airtime
@@ -389,6 +391,90 @@ class TestVehicleStage(unittest.TestCase):
             self.assertEqual(finish_frame.latitude, repeated_finish_frame.latitude)
             self.assertEqual(finish_frame.longitude, repeated_finish_frame.longitude)
             self.assertGreater(finish_frame.longitude, 67.0)
+
+
+class TestRealtimeRunRows(unittest.TestCase):
+    def test_creates_header_and_appends_final_run_counters(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output_path = Path(temp_dir) / "realtime_runs.csv"
+            stats = SimulationStats(
+                generated=15,
+                sent=6,
+                dropped=2,
+                collided=4,
+                not_sent=3,
+            )
+
+            for _ in range(2):
+                write_realtime_run_row(
+                    vehicle_count=8,
+                    sf=12,
+                    duty_cycle=0.01,
+                    duration_s=15.5,
+                    stage_length_m=4500,
+                    access="slotted",
+                    collisions_enabled=True,
+                    seed=1,
+                    gateway_mode="single",
+                    stats=stats,
+                    output_path=output_path,
+                )
+
+            with output_path.open(newline="", encoding="utf-8") as input_file:
+                reader = csv.DictReader(input_file)
+                rows = list(reader)
+
+            self.assertEqual(
+                reader.fieldnames,
+                [
+                    "timestamp",
+                    "vehicles",
+                    "sf",
+                    "duty_cycle",
+                    "duration_s",
+                    "stage_length_m",
+                    "access",
+                    "collisions_enabled",
+                    "seed",
+                    "gateway_mode",
+                    "generated",
+                    "sent",
+                    "dropped",
+                    "collided",
+                    "not_sent",
+                    "collision_rate",
+                ],
+            )
+            self.assertEqual(len(rows), 2)
+            self.assertIsNotNone(datetime.fromisoformat(rows[0]["timestamp"]).tzinfo)
+            self.assertEqual(rows[0]["vehicles"], "8")
+            self.assertEqual(rows[0]["collisions_enabled"], "True")
+            self.assertEqual(rows[0]["gateway_mode"], "single")
+            self.assertEqual(rows[0]["generated"], "15")
+            self.assertEqual(rows[0]["not_sent"], "3")
+            self.assertAlmostEqual(float(rows[0]["collision_rate"]), 1 / 3)
+
+    def test_collision_rate_is_zero_when_there_are_no_resolved_attempts(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output_path = Path(temp_dir) / "realtime_runs.csv"
+            write_realtime_run_row(
+                vehicle_count=1,
+                sf=7,
+                duty_cycle=0,
+                duration_s=1,
+                stage_length_m=100,
+                access="none",
+                collisions_enabled=False,
+                seed=None,
+                gateway_mode="route",
+                stats=SimulationStats(),
+                output_path=output_path,
+            )
+
+            with output_path.open(newline="", encoding="utf-8") as input_file:
+                row = next(csv.DictReader(input_file))
+
+            self.assertEqual(row["collision_rate"], "0")
 
 
 class TestDutyCycle(unittest.TestCase):

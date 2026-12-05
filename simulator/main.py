@@ -8,6 +8,7 @@ import random
 import time
 from bisect import bisect_left
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Sequence
 
@@ -455,6 +456,71 @@ def write_validation_row(
                 "collided": collided,
             }
         )
+        writer.writerow(row)
+
+
+def write_realtime_run_row(
+    vehicle_count: int,
+    sf: int,
+    duty_cycle: float,
+    duration_s: float,
+    stage_length_m: float,
+    access: str,
+    collisions_enabled: bool,
+    seed: int | None,
+    gateway_mode: str,
+    stats: SimulationStats,
+    output_path: Path | None = None,
+) -> None:
+    if output_path is None:
+        output_path = Path(__file__).resolve().parent / "results" / "realtime_runs.csv"
+
+    fieldnames = (
+        "timestamp",
+        "vehicles",
+        "sf",
+        "duty_cycle",
+        "duration_s",
+        "stage_length_m",
+        "access",
+        "collisions_enabled",
+        "seed",
+        "gateway_mode",
+        "generated",
+        "sent",
+        "dropped",
+        "collided",
+        "not_sent",
+        "collision_rate",
+    )
+    collision_attempts = stats.sent + stats.dropped + stats.collided
+    row = {
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "vehicles": vehicle_count,
+        "sf": sf,
+        "duty_cycle": duty_cycle,
+        "duration_s": duration_s,
+        "stage_length_m": stage_length_m,
+        "access": access,
+        "collisions_enabled": collisions_enabled,
+        "seed": seed,
+        "gateway_mode": gateway_mode,
+        "generated": stats.generated,
+        "sent": stats.sent,
+        "dropped": stats.dropped,
+        "collided": stats.collided,
+        "not_sent": stats.not_sent,
+        "collision_rate": (
+            stats.collided / collision_attempts if collision_attempts else 0
+        ),
+    }
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    write_header = not output_path.exists() or output_path.stat().st_size == 0
+    with output_path.open("a", newline="", encoding="utf-8") as output_file:
+        writer = csv.DictWriter(output_file, fieldnames=fieldnames)
+        if write_header:
+            writer.writeheader()
         writer.writerow(row)
 
 
@@ -924,10 +990,21 @@ async def main(args: argparse.Namespace) -> None:
         )
         await stats.drain_pending()
         await gateway.stop()
-        write_validation_row(
+        run_duration_s = max(
+            0.0,
+            asyncio.get_running_loop().time() - scenario_started_at,
+        )
+        write_realtime_run_row(
             args.vehicles,
+            args.sf,
+            args.duty_cycle,
+            run_duration_s,
+            effective_stage_length_m,
             effective_access,
-            stats.collided,
+            collision_registry is not None,
+            args.seed,
+            "single" if args.gateway_lat is not None else "route",
+            stats,
         )
         print_summary(stats, gateway, args.off_track_car)
 
