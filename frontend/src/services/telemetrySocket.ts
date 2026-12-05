@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { io, Socket } from 'socket.io-client';
+import { ChannelStatsPayload, useVehicleStore } from '../store/vehicleStore';
 
 export interface VehicleHistory {
   [vehicleId: string]: [number, number][];
@@ -15,6 +16,7 @@ export interface TelemetryData {
   rssi: number;
   snr: number;
   timestamp: number;
+  is_on_track?: boolean;
 }
 
 const SOCKET_URL = process.env.REACT_APP_WS_URL || 'http://localhost:3000';
@@ -56,6 +58,10 @@ export const useTelemetryStream = () => {
           [data.longitude, data.latitude] as [number, number],
         ].slice(-100),
       }));
+    });
+
+    socket.on('channel:stats', (data: ChannelStatsPayload) => {
+      useVehicleStore.getState().updateChannelStats(data);
     });
 
     return () => {

@@ -4,6 +4,7 @@ import 'mapbox-gl/dist/mapbox-gl.css';
 import './RaceDashboard.css';
 import { useTelemetryStream, TelemetryData } from '../services/telemetrySocket';
 import { Activity, Signal, Gauge, Navigation, WifiOff, Radio, Zap } from 'lucide-react';
+import { useVehicleStore } from '../store/vehicleStore';
 
 const AIRTIME_MAP: Record<number, number> = {
   7: 0.05658,
@@ -21,6 +22,9 @@ const getStaleThresholdMs = (): number => {
 };
 
 const STALE_THRESHOLD_MS = getStaleThresholdMs();
+const CHANNEL_STATS_STALE_MS = 6_000;
+const MAX_DUTY_COUNTDOWN_S = 86_400;
+const MARKER_ANIMATION_DURATION_MS = 600;
 
 const isVehicleActive = (vehicle: TelemetryData, now: number): boolean => {
   const ageMs = now - vehicle.timestamp;
@@ -29,8 +33,11 @@ const isVehicleActive = (vehicle: TelemetryData, now: number): boolean => {
 
 export const RaceDashboard: React.FC = () => {
   const { vehicles, history, isConnected, totalPackets } = useTelemetryStream();
+  const channelStats = useVehicleStore((state) => state.channelStats);
   const vehicleList = Object.values(vehicles) as TelemetryData[];
   const [currentTime, setCurrentTime] = useState(Date.now());
+  const isChannelStatsStale = !channelStats
+    || currentTime - channelStats.receivedAt >= CHANNEL_STATS_STALE_MS;
   const activeVehicles = vehicleList.filter((vehicle) => isVehicleActive(vehicle, currentTime));
   const averageSpeed = activeVehicles.length
     ? activeVehicles.reduce((total, vehicle) => total + vehicle.speedKmh, 0) / activeVehicles.length
@@ -50,6 +57,8 @@ export const RaceDashboard: React.FC = () => {
   const mapContainerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<mapboxgl.Map | null>(null);
   const markersRef = useRef<Record<string, mapboxgl.Marker>>({});
+  const markerFramesRef = useRef<Record<string, number>>({});
+  const markerTargetsRef = useRef<Record<string, [number, number]>>({});
   const isUserInteractingRef = useRef(false);
 
   useEffect(() => {
@@ -118,6 +127,11 @@ export const RaceDashboard: React.FC = () => {
       map.off('dragstart', markUserInteraction);
       map.off('wheel', markUserInteraction);
       Object.values(markersRef.current).forEach((marker) => marker.remove());
+      Object.values(markerFramesRef.current).forEach((frameId) =>
+        window.cancelAnimationFrame(frameId),
+      );
+      markerFramesRef.current = {};
+      markerTargetsRef.current = {};
       markersRef.current = {};
       map.remove();
       mapRef.current = null;
@@ -203,26 +217,15 @@ export const RaceDashboard: React.FC = () => {
     vehicleList.forEach((vehicle) => {
       const { vehicleId, longitude, latitude, heading } = vehicle;
       let marker = markersRef.current[vehicleId];
+      const target: [number, number] = [longitude, latitude];
 
       if (!marker) {
         const element = document.createElement('div');
         element.className = 'vehicle-marker';
-        element.style.cssText = `
-          width: 24px;
-          height: 24px;
-          background-color: #f59e0b;
-          border: 2px solid #ffffff;
-          border-radius: 50%;
-          display: flex;
-          align-items: center;
-          justify-content: center;
-          font-size: 10px;
-          font-weight: bold;
-          color: #000000;
-          box-shadow: 0 0 10px rgba(245, 158, 11, 0.8);
-          transition: transform 0.3s ease;
-        `;
-        element.textContent = vehicleId.replace('CAR_', '');
+        const body = document.createElement('div');
+        body.className = 'vehicle-marker__body';
+        body.textContent = vehicleId.replace('CAR_', '');
+        element.append(body);
 
         const popupContent = document.createElement('div');
         const vehicleLabel = document.createElement('strong');
@@ -237,13 +240,51 @@ export const RaceDashboard: React.FC = () => {
         marker.setLngLat([longitude, latitude]);
         marker.addTo(map);
         markersRef.current[vehicleId] = marker;
+        markerTargetsRef.current[vehicleId] = target;
       } else {
-        marker.setLngLat([longitude, latitude]);
+        const previousTarget = markerTargetsRef.current[vehicleId];
+        if (
+          !previousTarget
+          || previousTarget[0] !== longitude
+          || previousTarget[1] !== latitude
+        ) {
+          const previousFrame = markerFramesRef.current[vehicleId];
+          if (previousFrame !== undefined) {
+            window.cancelAnimationFrame(previousFrame);
+            delete markerFramesRef.current[vehicleId];
+          }
+
+          const startPosition = marker.getLngLat();
+          const start: [number, number] = [startPosition.lng, startPosition.lat];
+          let startedAt: number | null = null;
+          markerTargetsRef.current[vehicleId] = target;
+
+          const animate = (frameTime: number) => {
+            if (startedAt === null) startedAt = frameTime;
+            const progress = Math.min(
+              1,
+              Math.max(0, (frameTime - startedAt) / MARKER_ANIMATION_DURATION_MS),
+            );
+            marker?.setLngLat([
+              start[0] + (target[0] - start[0]) * progress,
+              start[1] + (target[1] - start[1]) * progress,
+            ]);
+
+            if (progress < 1) {
+              markerFramesRef.current[vehicleId] = window.requestAnimationFrame(animate);
+            } else {
+              delete markerFramesRef.current[vehicleId];
+            }
+          };
+
+          markerFramesRef.current[vehicleId] = window.requestAnimationFrame(animate);
+        }
       }
 
       const element = marker.getElement();
-      const mapPositionTransform = element.style.transform.split(' rotate(')[0];
-      element.style.transform = `${mapPositionTransform} rotate(${heading}deg)`;
+      element.classList.toggle('is-off-track', vehicle.is_on_track === false);
+      const markerBody = element.querySelector<HTMLElement>('.vehicle-marker__body');
+      if (markerBody) markerBody.style.transform = `rotate(${heading}deg)`;
 
       const popupContent = document.createElement('div');
       const vehicleLabel = document.createElement('strong');
@@ -254,6 +295,8 @@ export const RaceDashboard: React.FC = () => {
       marker.getPopup()?.setDOMContent(popupContent);
     });
   }, [vehicleList]);
+
+  const channelVehicles = channelStats ? Object.values(channelStats.vehicles) : [];
 
   return (
     <main className="race-dashboard">
@@ -289,6 +332,98 @@ export const RaceDashboard: React.FC = () => {
         <div className="race-dashboard__stat">
           <span className="race-dashboard__stat-label"><Activity aria-hidden="true" /> Total Packets Received</span>
           <strong>{totalPackets.toLocaleString()}</strong>
+        </div>
+      </section>
+
+      <section
+        className={`race-dashboard__lora${isChannelStatsStale ? ' is-stale' : ''}`}
+        aria-label="LoRa channel statistics"
+        data-testid="lora-panel"
+      >
+        <header className="race-dashboard__lora-header">
+          <div>
+            <p className="race-dashboard__eyebrow">CHANNEL</p>
+            <h2>LoRa performance</h2>
+          </div>
+          <div className="race-dashboard__lora-mode">
+            <span>Access: <strong>{channelStats?.access ?? '—'}</strong></span>
+            <span>
+              Collisions: <strong>{channelStats ? (channelStats.collisionsEnabled ? 'ON' : 'OFF') : '—'}</strong>
+            </span>
+            <span className="race-dashboard__lora-freshness" role="status">
+              {isChannelStatsStale ? 'STALE' : 'LIVE'}
+            </span>
+          </div>
+        </header>
+
+        <div className="race-dashboard__lora-vehicles">
+          {channelVehicles.map((vehicle) => {
+            const elapsedSeconds = channelStats
+              ? Math.max(0, (currentTime - channelStats.receivedAt) / 1000)
+              : 0;
+            const intervalMax = vehicle.dutyCycle > 0
+              ? vehicle.airtimeMs / 1000 / vehicle.dutyCycle
+              : vehicle.nextTxInS;
+            const countdownMax = Math.min(
+              MAX_DUTY_COUNTDOWN_S,
+              Math.max(1, intervalMax),
+            );
+            const countdown = Math.min(
+              countdownMax,
+              Math.max(0, vehicle.nextTxInS - elapsedSeconds),
+            );
+            const resolvedOutcomes = vehicle.sent
+              + vehicle.dropped
+              + vehicle.collided
+              + vehicle.notSent;
+            const collisionPercentage = resolvedOutcomes
+              ? (vehicle.collided / resolvedOutcomes) * 100
+              : 0;
+
+            return (
+              <article className="race-dashboard__lora-vehicle" key={vehicle.vehicleId}>
+                <header>
+                  <h3>{vehicle.vehicleId}</h3>
+                  <span>SF {vehicle.sf}</span>
+                </header>
+                <div className="race-dashboard__lora-airtime">
+                  <span>Airtime</span>
+                  <strong>{vehicle.airtimeMs.toFixed(2)} ms</strong>
+                </div>
+                <div className="race-dashboard__duty-cycle">
+                  <div className="race-dashboard__duty-cycle-label">
+                    <span>Duty-cycle countdown</span>
+                    <strong>{countdown.toFixed(1)} s</strong>
+                  </div>
+                  <div
+                    className="race-dashboard__duty-cycle-meter"
+                    role="meter"
+                    aria-label={`${vehicle.vehicleId} duty-cycle countdown`}
+                    aria-valuemin={0}
+                    aria-valuemax={countdownMax}
+                    aria-valuenow={countdown}
+                  >
+                    <span style={{ width: `${(countdown / countdownMax) * 100}%` }} />
+                  </div>
+                </div>
+                <dl className="race-dashboard__lora-counters">
+                  <div><dt>Sent</dt><dd>{vehicle.sent}</dd></div>
+                  <div><dt>Dropped</dt><dd>{vehicle.dropped}</dd></div>
+                  <div><dt>Collided</dt><dd>{vehicle.collided}</dd></div>
+                  <div><dt>Not sent</dt><dd>{vehicle.notSent}</dd></div>
+                  <div className="is-collision-rate">
+                    <dt>Collision rate</dt>
+                    <dd>{collisionPercentage.toFixed(1)}%</dd>
+                  </div>
+                </dl>
+              </article>
+            );
+          })}
+          {channelVehicles.length === 0 && (
+            <p className="race-dashboard__lora-empty" role="status">
+              Waiting for channel statistics...
+            </p>
+          )}
         </div>
       </section>
 

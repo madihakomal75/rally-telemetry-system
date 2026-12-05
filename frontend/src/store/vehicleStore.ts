@@ -3,12 +3,37 @@ import { create } from 'zustand';
 import { VehicleState, TelemetryPacket } from '../types/telemetry';
 import { GeofenceViolation, LeaderboardEntry } from '../types/race';
 
+export interface VehicleChannelStats {
+  vehicleId: string;
+  sf: number;
+  airtimeMs: number;
+  dutyCycle: number;
+  nextTxInS: number;
+  sent: number;
+  dropped: number;
+  collided: number;
+  notSent: number;
+}
+
+export interface ChannelStatsPayload {
+  access: 'random' | 'slotted' | 'jitter' | 'none';
+  collisionsEnabled: boolean;
+  vehicles: VehicleChannelStats[];
+}
+
+export interface ChannelStatsState extends Omit<ChannelStatsPayload, 'vehicles'> {
+  vehicles: Record<string, VehicleChannelStats>;
+  receivedAt: number;
+}
+
 interface VehicleStore {
   vehicles: Record<string, VehicleState>;
   selectedVehicleId: string | null;
   violations: Record<string, GeofenceViolation>;
   leaderboard: LeaderboardEntry[];
+  channelStats: ChannelStatsState | null;
   updateTelemetry: (packet: TelemetryPacket) => void;
+  updateChannelStats: (stats: ChannelStatsPayload) => void;
   startViolation: (violation: GeofenceViolation) => void;
   clearViolation: (vehicleId: string) => void;
   setLeaderboard: (leaderboard: LeaderboardEntry[]) => void;
@@ -20,6 +45,7 @@ export const useVehicleStore = create<VehicleStore>((set) => ({
   selectedVehicleId: null,
   violations: {},
   leaderboard: [],
+  channelStats: null,
 
   updateTelemetry: (packet: TelemetryPacket) =>
     set((state) => {
@@ -36,6 +62,22 @@ export const useVehicleStore = create<VehicleStore>((set) => ({
           },
         },
       };
+    }),
+
+  updateChannelStats: (stats: ChannelStatsPayload) =>
+    set({
+      channelStats: {
+        access: stats.access,
+        collisionsEnabled: stats.collisionsEnabled,
+        vehicles: stats.vehicles.reduce<Record<string, VehicleChannelStats>>(
+          (vehicles, vehicle) => {
+            vehicles[vehicle.vehicleId] = vehicle;
+            return vehicles;
+          },
+          {},
+        ),
+        receivedAt: Date.now(),
+      },
     }),
 
   startViolation: (violation: GeofenceViolation) =>
