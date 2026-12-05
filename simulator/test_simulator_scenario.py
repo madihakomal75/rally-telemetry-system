@@ -1,22 +1,28 @@
 import asyncio
+import csv
 import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 from shapely.geometry import LineString
 
+from collision import CollisionRegistry
 from main import (
     SimulationStats,
     interpolate_route_position,
     nearest_gateway_distance_m,
     parse_args,
     place_gateways,
+    reporting_interval_for,
     run_vehicle_simulation,
     should_drive_off_track,
+    vehicle_start_offset,
+    write_validation_row,
 )
 from lora_constraints import calculate_airtime
 from vehicle import SimulatedVehicle
@@ -120,6 +126,161 @@ class TestOffTrackScenario(unittest.TestCase):
                 sys, "argv", ["main.py", *cli_args]
             ), self.assertRaises(SystemExit):
                 parse_args()
+
+
+class TestCollisionWiring(unittest.TestCase):
+    def test_collision_cli_options_and_defaults(self):
+        with patch.object(sys, "argv", ["main.py"]):
+            defaults = parse_args()
+        self.assertEqual(defaults.collisions, "off")
+        self.assertEqual(defaults.access, "random")
+        self.assertIsNone(defaults.seed)
+
+        with patch.object(
+            sys,
+            "argv",
+            [
+                "main.py",
+                "--vehicles", "8",
+                "--collisions", "on",
+                "--access", "slotted",
+                "--seed", "1",
+            ],
+        ):
+            args = parse_args()
+        self.assertEqual(args.vehicles, 8)
+        self.assertEqual(args.collisions, "on")
+        self.assertEqual(args.access, "slotted")
+        self.assertEqual(args.seed, 1)
+
+    def test_slotted_vehicle_offset_is_its_reporting_slot_phase(self):
+        interval_s = reporting_interval_for(7, 0.01)
+        self.assertEqual(
+            vehicle_start_offset(2, 5, "slotted", interval_s, 10),
+            2 * interval_s / 5,
+        )
+
+    def test_collision_precedes_drop_and_sent_outcomes(self):
+        registry = CollisionRegistry()
+        start = time.monotonic()
+        first = registry.register(
+            vehicle_id="CAR_101",
+            gateway_id=0,
+            sf=7,
+            start_time=start,
+            airtime_s=0.1,
+        )
+        second = registry.register(
+            vehicle_id="CAR_102",
+            gateway_id=0,
+            sf=7,
+            start_time=start + 0.05,
+            airtime_s=0.1,
+        )
+        stats = SimulationStats(generated=2)
+        stats.record_outcome("dropped", first)
+        stats.record_outcome("sent", second)
+        stats.settle_pending(start + 1)
+
+        self.assertEqual(stats.collided, 2)
+        self.assertEqual(stats.dropped, 0)
+        self.assertEqual(stats.sent, 0)
+        stats.assert_all_packets_resolved()
+
+    def test_pdr_dropped_transmission_is_registered(self):
+        class FakeVehicle:
+            vehicle_id = "CAR_101"
+            distance_traveled_m = 0
+            stage_length_m = 0
+            update_interval_sec = 1
+
+            def step(self, elapsed_seconds=None):
+                return self
+
+            def model_dump(self):
+                return {
+                    "vehicle_id": self.vehicle_id,
+                    "latitude": 24.86,
+                    "longitude": 67.0,
+                    "altitude": 15,
+                    "speed_kmh": 60,
+                    "heading": 90,
+                    "timestamp": 1,
+                }
+
+        class FakeChannel:
+            sf = 7
+
+        class RecordingRegistry(CollisionRegistry):
+            registrations = 0
+
+            def register(self, **kwargs):
+                self.registrations += 1
+                return super().register(**kwargs)
+
+        stats = SimulationStats()
+        registry = RecordingRegistry()
+        with (
+            patch("main.calculate_packet_loss_probability", return_value=1.0),
+            patch("main.random.random", return_value=0.0),
+        ):
+            asyncio.run(
+                run_vehicle_simulation(
+                    FakeVehicle(),
+                    FakeChannel(),
+                    gateway=None,
+                    stats=stats,
+                    drop_rate_override=None,
+                    min_delay=0,
+                    max_delay=0,
+                    start_delay=0,
+                    off_track_car="CAR_102",
+                    scenario="normal",
+                    duty_cycle=0.01,
+                    gateways=[(24.86, 67.0)],
+                    scenario_started_at=0,
+                    collision_registry=registry,
+                    access="random",
+                    reporting_interval_s=reporting_interval_for(7, 0.01),
+                )
+            )
+            asyncio.run(stats.drain_pending())
+
+        self.assertEqual(registry.registrations, 1)
+        self.assertEqual(stats.generated, 1)
+        self.assertEqual(stats.dropped, 1)
+        stats.assert_all_packets_resolved()
+
+    def test_validation_csv_records_new_metadata_columns(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output_path = Path(temp_dir) / "validation.csv"
+            output_path.write_text("run_id,packets\nold,10\n", encoding="utf-8")
+            write_validation_row(5, "random", 2, output_path)
+            with output_path.open(newline="", encoding="utf-8-sig") as input_file:
+                reader = csv.DictReader(input_file)
+                self.assertEqual(
+                    reader.fieldnames,
+                    ["run_id", "packets", "vehicles", "access", "collided"],
+                )
+                self.assertEqual(
+                    list(reader),
+                    [
+                        {
+                            "run_id": "old",
+                            "packets": "10",
+                            "vehicles": "3",
+                            "access": "none",
+                            "collided": "0",
+                        },
+                        {
+                            "run_id": "",
+                            "packets": "",
+                            "vehicles": "5",
+                            "access": "random",
+                            "collided": "2",
+                        },
+                    ],
+                )
 
 
 class TestVehicleStage(unittest.TestCase):

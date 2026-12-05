@@ -148,6 +148,7 @@ class LoRaChannelSimulator:
         packet_loss_rate: float = 0.10,
         jitter_ms: float = 40.0,
         sf: int = 9,
+        rng: random.Random | None = None,
     ):
         if sf not in LORA_PROFILES:
             raise ValueError(f"Unsupported spreading factor: {sf}")
@@ -159,24 +160,36 @@ class LoRaChannelSimulator:
         self.packet_loss_rate = packet_loss_rate
         self.jitter_ms = jitter_ms
         self.sf = sf
+        self.rng = rng
 
     @staticmethod
-    def generate_radio_metrics() -> Dict[str, float]:
+    def generate_radio_metrics(
+        rng: random.Random | None = None,
+    ) -> Dict[str, float]:
+        source = rng if rng is not None else random
         return {
-            "rssi": round(random.uniform(-115.0, -85.0), 1),
-            "snr": round(random.uniform(-10.0, 10.0), 1),
+            "rssi": round(source.uniform(-115.0, -85.0), 1),
+            "snr": round(source.uniform(-10.0, 10.0), 1),
         }
 
-    async def transmit(self, payload: bytes) -> Tuple[bool, Optional[bytes], Dict[str, Any]]:
-        if random.random() < self.packet_loss_rate:
+    async def transmit(
+        self,
+        payload: bytes,
+        rng: random.Random | None = None,
+    ) -> Tuple[bool, Optional[bytes], Dict[str, Any]]:
+        source = rng if rng is not None else self.rng
+        if source is None:
+            source = random
+
+        if source.random() < self.packet_loss_rate:
             return False, None, {}
 
         airtime_seconds = calculate_airtime(len(payload), self.sf)
-        jitter = random.uniform(-self.jitter_ms, self.jitter_ms)
+        jitter = source.uniform(-self.jitter_ms, self.jitter_ms)
         latency_seconds = max(0.0, airtime_seconds + jitter / 1000)
         await asyncio.sleep(latency_seconds)
 
-        metrics = self.generate_radio_metrics()
+        metrics = self.generate_radio_metrics(source)
         metrics["airtime_delay_ms"] = round(latency_seconds * 1000, 1)
         metrics["payload_bytes"] = len(payload)
         return True, payload, metrics

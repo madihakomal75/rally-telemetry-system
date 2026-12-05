@@ -1,14 +1,17 @@
 import argparse
 import asyncio
+import csv
 import json
 import math
 import os
 import random
+import time
 from bisect import bisect_left
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Sequence
 
+from collision import CollisionRegistry, Transmission
 from gateway_client import NestJSGatewayClient
 from lora_constraints import (
     LoRaPayloadSerializer,
@@ -43,8 +46,62 @@ class SimulationStats:
     generated: int = 0
     sent: int = 0
     dropped: int = 0
+    collided: int = 0
     not_sent: int = 0
     max_vehicle_gateway_distance_m: float = 0.0
+    pending_outcomes: list[tuple[Transmission, str]] = field(default_factory=list)
+
+    def record_outcome(
+        self,
+        outcome: str,
+        transmission: Transmission | None = None,
+    ) -> None:
+        if outcome not in ("sent", "dropped", "not_sent"):
+            raise ValueError(f"Unsupported packet outcome: {outcome}")
+        if transmission is not None and transmission.end_time > time.monotonic():
+            self.pending_outcomes.append((transmission, outcome))
+            return
+        self._finalize_outcome(outcome, transmission)
+
+    def settle_pending(self, now: float | None = None) -> None:
+        current_time = time.monotonic() if now is None else now
+        pending = []
+        for transmission, outcome in self.pending_outcomes:
+            if transmission.end_time <= current_time:
+                self._finalize_outcome(outcome, transmission)
+            else:
+                pending.append((transmission, outcome))
+        self.pending_outcomes = pending
+
+    async def drain_pending(self) -> None:
+        while self.pending_outcomes:
+            self.settle_pending()
+            if self.pending_outcomes:
+                next_end = min(
+                    transmission.end_time
+                    for transmission, _ in self.pending_outcomes
+                )
+                await asyncio.sleep(max(0.0, next_end - time.monotonic()))
+
+    def _finalize_outcome(
+        self,
+        outcome: str,
+        transmission: Transmission | None,
+    ) -> None:
+        terminal_outcome = (
+            "collided"
+            if transmission is not None and transmission.collided
+            else outcome
+        )
+        setattr(self, terminal_outcome, getattr(self, terminal_outcome) + 1)
+
+    def assert_all_packets_resolved(self) -> None:
+        terminal_count = self.sent + self.dropped + self.collided + self.not_sent
+        if self.generated != terminal_count:
+            raise RuntimeError(
+                f"Packet outcome mismatch: generated={self.generated}, "
+                f"terminal={terminal_count}"
+            )
 
 
 GatewayPosition = tuple[float, float]
@@ -170,6 +227,24 @@ def parse_args() -> argparse.Namespace:
         help="number of concurrent vehicles (default: 3; env: VEHICLES)",
     )
     parser.add_argument(
+        "--collisions",
+        choices=("on", "off"),
+        default="off",
+        help="enable simulated LoRa collisions (default: off)",
+    )
+    parser.add_argument(
+        "--access",
+        choices=("random", "slotted", "jitter"),
+        default="random",
+        help="transmission access schedule when collisions are enabled (default: random)",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help="optional random seed for reproducible simulation runs",
+    )
+    parser.add_argument(
         "--drop-rate", type=float, default=os.getenv("DROP_RATE"),
         help="optional packet loss probability override (0 to 1; default: use SF/distance PDR model)",
     )
@@ -260,6 +335,105 @@ def parse_args() -> argparse.Namespace:
     return args
 
 
+def reporting_interval_for(sf: int, duty_cycle: float) -> float:
+    airtime_s = calculate_airtime(21, sf)
+    minimum_interval_s = max(
+        airtime_s,
+        calculate_duty_cycle_delay(airtime_s, duty_cycle, 0),
+    )
+    return minimum_interval_s / 0.9
+
+
+def vehicle_start_offset(
+    index: int,
+    vehicle_count: int,
+    access: str,
+    reporting_interval_s: float,
+    stagger_s: float,
+) -> float:
+    if access == "slotted":
+        return index * reporting_interval_s / vehicle_count
+    return index * stagger_s
+
+
+def migrate_validation_csv(output_path: Path) -> list[str]:
+    required_fields = ("vehicles", "access", "collided")
+    fieldnames = list(required_fields)
+    if not output_path.exists():
+        return fieldnames
+
+    with output_path.open(newline="", encoding="utf-8-sig") as input_file:
+        reader = csv.DictReader(input_file)
+        if reader.fieldnames is None:
+            raise ValueError(f"{output_path} is missing a CSV header")
+        raw_fieldnames = reader.fieldnames
+        normalized_fieldnames = [
+            fieldname.lstrip("\ufeff").strip('"')
+            for fieldname in raw_fieldnames
+        ]
+        fieldnames = list(
+            dict.fromkeys((*normalized_fieldnames, *required_fields))
+        )
+        rows = [
+            {
+                normalized_fieldnames[index]: row.get(raw_fieldnames[index], "")
+                for index in range(len(raw_fieldnames))
+            }
+            for row in reader
+        ]
+    needs_migration = (
+        normalized_fieldnames != raw_fieldnames
+        or any(field not in normalized_fieldnames for field in required_fields)
+        or any(
+            not row.get(field)
+            for row in rows
+            for field in required_fields
+        )
+    )
+    if needs_migration:
+        for row in rows:
+            row.setdefault("vehicles", "")
+            row.setdefault("access", "")
+            row.setdefault("collided", "")
+            row["vehicles"] = row["vehicles"] or "3"
+            row["access"] = row["access"] or "none"
+            row["collided"] = row["collided"] or "0"
+        with output_path.open("w", newline="", encoding="utf-8-sig") as output_file:
+            writer = csv.DictWriter(output_file, fieldnames=fieldnames)
+            writer.writeheader()
+            writer.writerows(rows)
+    return fieldnames
+
+
+def write_validation_row(
+    vehicle_count: int,
+    access: str,
+    collided: int,
+    output_path: Path | None = None,
+) -> None:
+    if output_path is None:
+        output_path = Path(__file__).resolve().parent / "results" / "validation.csv"
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    fieldnames = migrate_validation_csv(output_path)
+    write_header = not output_path.exists()
+    with output_path.open("a", newline="", encoding="utf-8") as output_file:
+        writer = csv.DictWriter(
+            output_file,
+            fieldnames=fieldnames,
+        )
+        if write_header:
+            writer.writeheader()
+        row = {field: "" for field in fieldnames}
+        row.update(
+            {
+                "vehicles": vehicle_count,
+                "access": access,
+                "collided": collided,
+            }
+        )
+        writer.writerow(row)
+
+
 async def run_vehicle_simulation(
     vehicle: SimulatedVehicle,
     channel: LoRaChannelSimulator,
@@ -274,7 +448,17 @@ async def run_vehicle_simulation(
     duty_cycle: float,
     gateways: Sequence[GatewayPosition],
     scenario_started_at: float,
+    collision_registry: CollisionRegistry | None = None,
+    access: str = "random",
+    access_rng: random.Random | None = None,
+    reporting_interval_s: float | None = None,
 ) -> None:
+    if collision_registry is not None:
+        if access not in ("random", "slotted", "jitter"):
+            raise ValueError(f"Unsupported access mode: {access}")
+        if reporting_interval_s is None or reporting_interval_s <= 0:
+            raise ValueError("reporting_interval_s must be greater than 0")
+
     if start_delay:
         await asyncio.sleep(start_delay)
     print(f"[START] {vehicle.vehicle_id} initialized (offset {vehicle.distance_traveled_m:.1f} m).")
@@ -283,9 +467,14 @@ async def run_vehicle_simulation(
     last_step_at = loop.time() - vehicle.update_interval_sec
     last_transmission_at: float | None = None
     last_airtime_seconds = 0.0
+    next_access_start_at: float | None = None
     was_off_track = False
     while True:
-        if last_transmission_at is not None:
+        if collision_registry is not None and next_access_start_at is not None:
+            access_wait = next_access_start_at - loop.time()
+            if access_wait > 0:
+                await asyncio.sleep(access_wait)
+        elif last_transmission_at is not None:
             remaining_delay = calculate_duty_cycle_delay(
                 last_airtime_seconds,
                 duty_cycle,
@@ -345,43 +534,99 @@ async def run_vehicle_simulation(
         )
         last_airtime_seconds = calculate_airtime(len(payload), channel.sf)
         last_transmission_at = loop.time()
-        if random.random() < loss_probability:
-            stats.dropped += 1
-            print(
-                f"[DROP] {vehicle.vehicle_id}: loss probability {loss_probability:.1%} "
-                f"at {distance_m:.1f} m."
+        transmission = None
+        if collision_registry is not None:
+            transmission = collision_registry.register(
+                vehicle_id=vehicle.vehicle_id,
+                gateway_id=0,
+                sf=channel.sf,
+                start_time=last_transmission_at,
+                airtime_s=last_airtime_seconds,
             )
-            if at_finish:
-                print(f"[FINISH] {vehicle.vehicle_id} reached the stage finish.")
-                break
-            await asyncio.sleep(vehicle.update_interval_sec)
-            continue
+            if access == "random":
+                minimum_interval_s = max(
+                    last_airtime_seconds,
+                    calculate_duty_cycle_delay(
+                        last_airtime_seconds,
+                        duty_cycle,
+                        0,
+                    ),
+                )
+                interval_mean_s = reporting_interval_s - minimum_interval_s
+                if interval_mean_s <= 0:
+                    raise ValueError("reporting interval must exceed the duty-cycle minimum")
+                source = access_rng if access_rng is not None else random
+                next_interval_s = minimum_interval_s + source.expovariate(
+                    1 / interval_mean_s
+                )
+            elif access == "jitter":
+                minimum_interval_s = max(
+                    last_airtime_seconds,
+                    calculate_duty_cycle_delay(
+                        last_airtime_seconds,
+                        duty_cycle,
+                        0,
+                    ),
+                )
+                source = access_rng if access_rng is not None else random
+                next_interval_s = max(
+                    minimum_interval_s,
+                    0.9 * reporting_interval_s + source.uniform(
+                        0,
+                        0.2 * reporting_interval_s,
+                    ),
+                )
+            else:
+                next_interval_s = reporting_interval_s
+            next_access_start_at = last_transmission_at + next_interval_s
 
-        delivered, rx_bytes, metrics = await channel.transmit(payload)
-        if not delivered or rx_bytes is None:
-            stats.dropped += 1
-            print(f"[DROP] {vehicle.vehicle_id}: packet lost on the simulated LoRa channel.")
-            if at_finish:
-                print(f"[FINISH] {vehicle.vehicle_id} reached the stage finish.")
-                break
-            await asyncio.sleep(vehicle.update_interval_sec)
-            continue
-
-        # Variable cellular/satellite backhaul delay before emitting the WebSocket frame.
-        await asyncio.sleep(random.uniform(min_delay, max_delay))
-        unpacked_data = LoRaPayloadSerializer.unpack(rx_bytes)
-        unpacked_data["timestamp"] = frame.timestamp
-
-        emitted = await gateway.emit_telemetry(unpacked_data, metrics)
-        if emitted:
-            stats.sent += 1
-        else:
-            stats.not_sent += 1
+        outcome_recorded = False
+        try:
+            if random.random() < loss_probability:
+                stats.record_outcome("dropped", transmission)
+                outcome_recorded = True
+                print(
+                    f"[DROP] {vehicle.vehicle_id}: loss probability {loss_probability:.1%} "
+                    f"at {distance_m:.1f} m."
+                )
+            else:
+                delivered, rx_bytes, metrics = await channel.transmit(payload)
+                if not delivered or rx_bytes is None:
+                    stats.record_outcome("dropped", transmission)
+                    outcome_recorded = True
+                    print(
+                        f"[DROP] {vehicle.vehicle_id}: packet lost on the simulated LoRa channel."
+                    )
+                else:
+                    if transmission is not None:
+                        remaining_airtime = transmission.end_time - loop.time()
+                        if remaining_airtime > 0:
+                            await asyncio.sleep(remaining_airtime)
+                    if transmission is None or not transmission.collided:
+                        # Variable cellular/satellite backhaul delay before emitting the WebSocket frame.
+                        await asyncio.sleep(random.uniform(min_delay, max_delay))
+                        unpacked_data = LoRaPayloadSerializer.unpack(rx_bytes)
+                        unpacked_data["timestamp"] = frame.timestamp
+                        emitted = await gateway.emit_telemetry(unpacked_data, metrics)
+                        outcome = "sent" if emitted else "not_sent"
+                    else:
+                        outcome = "sent"
+                    stats.record_outcome(outcome, transmission)
+                    outcome_recorded = True
+        except asyncio.CancelledError:
+            if not outcome_recorded:
+                stats.record_outcome("not_sent", transmission)
+            raise
+        except Exception:
+            if not outcome_recorded:
+                stats.record_outcome("not_sent", transmission)
+            raise
 
         if at_finish:
             print(f"[FINISH] {vehicle.vehicle_id} reached the stage finish.")
             break
-        await asyncio.sleep(vehicle.update_interval_sec)
+        if collision_registry is None:
+            await asyncio.sleep(vehicle.update_interval_sec)
 
 
 async def report_status(
@@ -389,6 +634,7 @@ async def report_status(
 ) -> None:
     loop = asyncio.get_running_loop()
     while not stop_event.is_set():
+        stats.settle_pending(loop.time())
         dropped_pct = 100 * stats.dropped / stats.generated if stats.generated else 0.0
         connection = "CONNECTED" if gateway.is_connected else "DISCONNECTED"
         if gateway.last_leaderboard_update_at is not None:
@@ -399,7 +645,8 @@ async def report_status(
             )
         print(
             f"[STATUS] WS: {connection} | Generated: {stats.generated} | Sent: {stats.sent} | "
-            f"Dropped: {stats.dropped} ({dropped_pct:.1f}%) | Not sent: {stats.not_sent}",
+            f"Dropped: {stats.dropped} ({dropped_pct:.1f}%) | "
+            f"Collided: {stats.collided} | Not sent: {stats.not_sent}",
             flush=True,
         )
         try:
@@ -428,9 +675,15 @@ def print_summary(
         if expected_violations
         else None
     )
+    stats.assert_all_packets_resolved()
     print(
-        f"\n[SUMMARY] Generated {stats.generated} packets | Sent: {stats.sent} | "
-        f"Dropped: {stats.dropped} ({dropped_pct:.1f}%) | Not sent: {stats.not_sent} | "
+        f"\n[COUNTERS] generated={stats.generated} sent={stats.sent} "
+        f"dropped={stats.dropped} collided={stats.collided} not_sent={stats.not_sent}"
+    )
+    print(
+        f"[SUMMARY] Generated {stats.generated} packets | Sent: {stats.sent} | "
+        f"Dropped: {stats.dropped} ({dropped_pct:.1f}%) | "
+        f"Collided: {stats.collided} | Not sent: {stats.not_sent} | "
         f"Maximum observed vehicle-gateway distance: "
         f"{stats.max_vehicle_gateway_distance_m:.1f} m"
     )
@@ -448,16 +701,27 @@ def print_summary(
 
 
 async def main(args: argparse.Namespace) -> None:
+    if args.seed is not None:
+        random.seed(args.seed)
     if not args.track.exists():
         args.track.write_text(json.dumps(SAMPLE_TRACK_GEOJSON, indent=2), encoding="utf-8")
 
     gateway = NestJSGatewayClient(server_url=args.backend_url)
     await gateway.start()
 
-    # The per-packet PDR/override check above is the only modeled loss source.
-    channel = LoRaChannelSimulator(packet_loss_rate=0.0, sf=args.sf)
+    # PDR models coverage loss; the optional registry models channel collisions.
+    channel = LoRaChannelSimulator(
+        packet_loss_rate=0.0,
+        sf=args.sf,
+        rng=random.Random(args.seed) if args.seed is not None else None,
+    )
     stats = SimulationStats()
     stop_event = asyncio.Event()
+    collision_registry = (
+        CollisionRegistry() if args.collisions == "on" else None
+    )
+    reporting_interval_s = reporting_interval_for(args.sf, args.duty_cycle)
+    effective_access = args.access if collision_registry is not None else "none"
 
     speed_presets = (80.0, 65.0, 90.0)
     vehicles = []
@@ -504,12 +768,30 @@ async def main(args: argparse.Namespace) -> None:
                 args.drop_rate,
                 args.min_delay,
                 args.max_delay,
-                start_delay=index * args.stagger_s,
+                start_delay=(
+                    vehicle_start_offset(
+                        index,
+                        args.vehicles,
+                        args.access,
+                        reporting_interval_s,
+                        args.stagger_s,
+                    )
+                    if collision_registry is not None
+                    else index * args.stagger_s
+                ),
                 off_track_car=args.off_track_car,
                 scenario=args.scenario,
                 duty_cycle=args.duty_cycle,
                 gateways=gateways,
                 scenario_started_at=scenario_started_at,
+                collision_registry=collision_registry,
+                access=args.access,
+                access_rng=(
+                    random.Random(args.seed + (index + 1) * 1_000_003)
+                    if args.seed is not None
+                    else random.Random()
+                ),
+                reporting_interval_s=reporting_interval_s,
             )
         )
         for index, vehicle in enumerate(vehicles)
@@ -520,6 +802,7 @@ async def main(args: argparse.Namespace) -> None:
         f"[CONFIG] Vehicles: {args.vehicles} | Loss model: "
         f"{f'override {args.drop_rate:.1%}' if args.drop_rate is not None else 'SF/distance PDR'} | "
         f"SF: {args.sf} | Duty cycle: {args.duty_cycle:.1%} | Scenario: {args.scenario} | "
+        f"Collisions: {args.collisions} | Access: {effective_access} | Seed: {args.seed} | "
         f"Backhaul jitter: {args.min_delay:.2f}-{args.max_delay:.2f}s | "
         f"Gateway: {args.backend_url}"
     )
@@ -535,7 +818,13 @@ async def main(args: argparse.Namespace) -> None:
             task.cancel()
         status_task.cancel()
         await asyncio.gather(*tasks, status_task, return_exceptions=True)
+        await stats.drain_pending()
         await gateway.stop()
+        write_validation_row(
+            args.vehicles,
+            effective_access,
+            stats.collided,
+        )
         print_summary(stats, gateway, args.off_track_car)
 
 
