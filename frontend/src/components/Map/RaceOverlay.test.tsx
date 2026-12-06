@@ -33,12 +33,34 @@ describe('RaceOverlay', () => {
             elapsedSeconds: 100,
             penaltySeconds: 5,
             totalSeconds: 105,
+            checkpointsCompleted: 3,
           },
         ]}
         now={0}
       />,
     );
 
-    expect(screen.getByRole('table')).toHaveTextContent('1CAR_101105.0 s5.0 s');
+    expect(screen.getByRole('table')).toHaveTextContent('1CAR_101FINISHED · 105.0 s5.0 s');
+  });
+
+  it('shows checkpoint progress for unfinished vehicles', () => {
+    render(
+      <RaceOverlay
+        violations={{}}
+        leaderboard={[
+          {
+            rank: 1,
+            vehicleId: 'CAR_101',
+            elapsedSeconds: 0,
+            penaltySeconds: 0,
+            totalSeconds: 0,
+            checkpointsCompleted: 1,
+          },
+        ]}
+        now={0}
+      />,
+    );
+
+    expect(screen.getByRole('table')).toHaveTextContent('1CAR_101CP 1/30.0 s');
   });
 });

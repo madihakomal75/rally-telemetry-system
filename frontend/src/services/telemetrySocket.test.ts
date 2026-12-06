@@ -14,9 +14,17 @@ jest.mock('socket.io-client', () => ({
 }));
 
 describe('useTelemetryStream channel stats', () => {
+  beforeEach(() => {
+    jest.spyOn(global, 'fetch').mockResolvedValue({
+      ok: true,
+      json: async () => [],
+    } as Response);
+  });
+
   afterEach(() => {
     Object.keys(mockEventHandlers).forEach((event) => delete mockEventHandlers[event]);
-    useVehicleStore.setState({ channelStats: null });
+    useVehicleStore.setState({ channelStats: null, leaderboard: [] });
+    jest.restoreAllMocks();
   });
 
   it('stores the latest channel stats by vehicle when the event arrives', () => {
@@ -48,6 +56,16 @@ describe('useTelemetryStream channel stats', () => {
       vehicles: { CAR_104: event.vehicles[0] },
     });
     expect(useVehicleStore.getState().channelStats?.receivedAt).toEqual(expect.any(Number));
+    const leaderboard = [{
+      rank: 1,
+      vehicleId: 'CAR_104',
+      elapsedSeconds: 30,
+      penaltySeconds: 0,
+      totalSeconds: 30,
+      checkpointsCompleted: 3,
+    }];
+    act(() => mockEventHandlers['leaderboard:update'](leaderboard));
+    expect(useVehicleStore.getState().leaderboard).toEqual(leaderboard);
     unmount();
   });
 });

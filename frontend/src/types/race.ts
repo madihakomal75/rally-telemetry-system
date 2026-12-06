@@ -10,4 +10,5 @@ export interface LeaderboardEntry {
   elapsedSeconds: number;
   penaltySeconds: number;
   totalSeconds: number;
+  checkpointsCompleted?: number;
 }

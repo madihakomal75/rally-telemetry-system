@@ -1,5 +1,5 @@
 import React from 'react';
-import { act, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen } from '@testing-library/react';
 import { RaceDashboard } from './RaceDashboard';
 import { useTelemetryStream, TelemetryData } from '../services/telemetrySocket';
 import { ChannelStatsState, useVehicleStore } from '../store/vehicleStore';
@@ -127,7 +127,7 @@ describe('RaceDashboard LoRa panel and markers', () => {
       isConnected: true,
       totalPackets: 0,
     });
-    useVehicleStore.setState({ channelStats: null });
+    useVehicleStore.setState({ channelStats: null, leaderboard: [] });
   });
 
   afterEach(() => {
@@ -141,10 +141,15 @@ describe('RaceDashboard LoRa panel and markers', () => {
 
     expect(screen.getByText('Access:')).toHaveTextContent('random');
     expect(screen.getByText('Collisions:')).toHaveTextContent('ON');
+    expect(screen.getByText('Fleet sent').parentElement).toHaveTextContent('10');
+    expect(screen.getByText('Fleet dropped').parentElement).toHaveTextContent('1');
+    expect(screen.getByText('Fleet collided').parentElement).toHaveTextContent('2');
+    expect(screen.getByText('Collision %').parentElement).toHaveTextContent('15.4%');
+    fireEvent.click(screen.getByRole('button', { name: 'Expand' }));
     expect(screen.getByText('SF 7')).toBeInTheDocument();
     expect(screen.getByText('56.58 ms')).toBeInTheDocument();
-    expect(screen.getByText('10')).toBeInTheDocument();
-    expect(screen.getByText('15.4%')).toBeInTheDocument();
+    expect(screen.getAllByText('10')).toHaveLength(2);
+    expect(screen.getAllByText('15.4%')).toHaveLength(2);
     expect(screen.getByText('0.0%')).toBeInTheDocument();
   });
 
@@ -165,9 +170,48 @@ describe('RaceDashboard LoRa panel and markers', () => {
     });
     render(<RaceDashboard />);
 
+    fireEvent.click(screen.getByRole('button', { name: 'Expand' }));
     const meter = screen.getByRole('meter', { name: 'CAR_101 duty-cycle countdown' });
     expect(meter).toHaveAttribute('aria-valuemax', '2');
     expect(meter).toHaveAttribute('aria-valuenow', '2');
+  });
+
+  it('keeps the LoRa panel visible by default and lets users collapse its content', () => {
+    render(<RaceDashboard />);
+
+    expect(screen.getByTestId('lora-panel')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Hide LoRa panel' }));
+    const showPanelButton = screen.getByRole('button', { name: 'Show LoRa panel' });
+    expect(showPanelButton.closest('.race-dashboard__lora-header')).toBeInTheDocument();
+    expect(document.getElementById('lora-panel-content')).toHaveAttribute('hidden');
+    expect(showPanelButton).toHaveAttribute(
+      'aria-expanded',
+      'false',
+    );
+  });
+
+  it('shows eight vehicles in compact rows by default and expands the detailed cards', () => {
+    const channelVehicles = Array.from({ length: 8 }, (_, index) => ({
+      ...channelStats.vehicles.CAR_101,
+      vehicleId: `CAR_${101 + index}`,
+    }));
+    useVehicleStore.setState({
+      channelStats: {
+        ...channelStats,
+        vehicles: Object.fromEntries(
+          channelVehicles.map((vehicle) => [vehicle.vehicleId, vehicle]),
+        ),
+      },
+    });
+    const { container } = render(<RaceDashboard />);
+
+    expect(container.querySelectorAll('.race-dashboard__lora-compact-row')).toHaveLength(8);
+    expect(container.querySelectorAll('.race-dashboard__lora-vehicle')).toHaveLength(0);
+    expect(container.querySelectorAll('.race-dashboard__duty-cycle-meter')).toHaveLength(0);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Expand' }));
+    expect(container.querySelectorAll('.race-dashboard__lora-vehicle')).toHaveLength(8);
+    expect(container.querySelectorAll('.race-dashboard__duty-cycle-meter')).toHaveLength(8);
   });
 
   it('marks channel stats stale after six seconds without an update', () => {
@@ -216,5 +260,42 @@ describe('RaceDashboard LoRa panel and markers', () => {
 
     unmount();
     expect(cancelFrame).toHaveBeenCalledWith(nextFrameId - 1);
+  });
+
+  it('pins finished markers at the finish and renders a dimmed offset flag', () => {
+    const requestFrame = jest.spyOn(window, 'requestAnimationFrame')
+      .mockImplementation(() => 1);
+    mockUseTelemetryStream.mockReturnValue({
+      vehicles: { CAR_101: makeTelemetry(24.86, 67, false) },
+      history: {},
+      isConnected: true,
+      totalPackets: 1,
+    });
+    useVehicleStore.setState({
+      leaderboard: [{
+        rank: 1,
+        vehicleId: 'CAR_101',
+        elapsedSeconds: 100,
+        penaltySeconds: 0,
+        totalSeconds: 100,
+        checkpointsCompleted: 3,
+      }],
+    });
+    const { rerender } = render(<RaceDashboard />);
+
+    const marker = document.querySelector('.vehicle-marker.is-finished');
+    expect(marker).toBeInTheDocument();
+    expect(marker).not.toHaveClass('is-off-track');
+    expect(marker?.querySelector('.vehicle-marker__body')).toHaveStyle({ opacity: '0.45' });
+    expect(marker?.querySelector('.vehicle-marker__finish-flag')).toHaveTextContent('FINISHED');
+
+    mockUseTelemetryStream.mockReturnValue({
+      vehicles: { CAR_101: makeTelemetry(24.861, 67.001, false) },
+      history: {},
+      isConnected: true,
+      totalPackets: 2,
+    });
+    rerender(<RaceDashboard />);
+    expect(requestFrame).not.toHaveBeenCalled();
   });
 });

@@ -1,7 +1,7 @@
 // hooks/useTelemetrySocket.ts
 import { useEffect, useRef } from 'react';
 import { io, Socket } from 'socket.io-client';
-import { useVehicleStore } from '../store/vehicleStore';
+import { ChannelStatsPayload, useVehicleStore } from '../store/vehicleStore';
 import { TelemetryPacket } from '../types/telemetry';
 import { GeofenceViolation, LeaderboardEntry } from '../types/race';
 
@@ -29,6 +29,7 @@ export const useTelemetrySocket = () => {
   const startViolation = useVehicleStore((state) => state.startViolation);
   const clearViolation = useVehicleStore((state) => state.clearViolation);
   const setLeaderboard = useVehicleStore((state) => state.setLeaderboard);
+  const updateChannelStats = useVehicleStore((state) => state.updateChannelStats);
 
   useEffect(() => {
     let active = true;
@@ -69,6 +70,9 @@ export const useTelemetrySocket = () => {
       };
       updateTelemetry(telemetryPacket);
     });
+    socketRef.current.on('channel:stats', (stats: ChannelStatsPayload) =>
+      updateChannelStats(stats),
+    );
     socketRef.current.on(
       'geofence:violation',
       (violation: GeofenceViolation) => startViolation(violation),
@@ -87,5 +91,5 @@ export const useTelemetrySocket = () => {
         socketRef.current.disconnect();
       }
     };
-  }, [clearViolation, setLeaderboard, startViolation, updateTelemetry]);
+  }, [clearViolation, setLeaderboard, startViolation, updateChannelStats, updateTelemetry]);
 };

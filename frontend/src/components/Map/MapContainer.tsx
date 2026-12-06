@@ -6,6 +6,7 @@ import { VehicleMarker } from './VehicleMarker';
 import { useVehicleStore } from '../../store/vehicleStore';
 import { useTelemetrySocket } from '../../hooks/useTelemetrySocket';
 import { RaceOverlay } from './RaceOverlay';
+import { LoRaPanel } from '../LoRaPanel';
 import 'leaflet/dist/leaflet.css';
 
 export const MapComponent: React.FC = () => {
@@ -13,6 +14,11 @@ export const MapComponent: React.FC = () => {
   const vehicles = useVehicleStore((state) => state.vehicles);
   const violations = useVehicleStore((state) => state.violations);
   const leaderboard = useVehicleStore((state) => state.leaderboard);
+  const finishedOffsets = new Map<string, number>(
+    leaderboard
+      .filter((entry) => entry.checkpointsCompleted === 3)
+      .map((entry, index): [string, number] => [entry.vehicleId, index]),
+  );
   const [now, setNow] = useState(Date.now());
 
   useEffect(() => {
@@ -41,10 +47,16 @@ export const MapComponent: React.FC = () => {
         <TrackLayer />
 
         {Object.values(vehicles).map((vehicle) => (
-          <VehicleMarker key={vehicle.vehicle_id} vehicle={vehicle} />
+          <VehicleMarker
+            key={vehicle.vehicle_id}
+            vehicle={vehicle}
+            isFinished={finishedOffsets.has(vehicle.vehicle_id)}
+            finishOffset={finishedOffsets.get(vehicle.vehicle_id) ?? 0}
+          />
         ))}
       </LeafletMap>
       <RaceOverlay violations={violations} leaderboard={leaderboard} now={now} />
+      <LoRaPanel />
     </div>
   );
 };

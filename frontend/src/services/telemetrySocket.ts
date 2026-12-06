@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { io, Socket } from 'socket.io-client';
 import { ChannelStatsPayload, useVehicleStore } from '../store/vehicleStore';
+import { LeaderboardEntry } from '../types/race';
 
 export interface VehicleHistory {
   [vehicleId: string]: [number, number][];
@@ -20,14 +21,31 @@ export interface TelemetryData {
 }
 
 const SOCKET_URL = process.env.REACT_APP_WS_URL || 'http://localhost:3000';
+const API_URL = process.env.REACT_APP_API_URL || 'http://localhost:3000';
 
 export const useTelemetryStream = () => {
+  const setLeaderboard = useVehicleStore((state) => state.setLeaderboard);
   const [vehicles, setVehicles] = useState<Record<string, TelemetryData>>({});
   const [history, setHistory] = useState<VehicleHistory>({});
   const [totalPackets, setTotalPackets] = useState(0);
   const [isConnected, setIsConnected] = useState(false);
 
   useEffect(() => {
+    let active = true;
+    const loadLeaderboard = async () => {
+      try {
+        const response = await fetch(`${API_URL}/api/v1/leaderboard`);
+        if (!response.ok) {
+          throw new Error(`Leaderboard request failed: ${response.status}`);
+        }
+        const leaderboard = (await response.json()) as LeaderboardEntry[];
+        if (active) setLeaderboard(leaderboard);
+      } catch (error: unknown) {
+        console.error('Failed to load leaderboard:', error);
+      }
+    };
+    void loadLeaderboard();
+
     const socket: Socket = io(SOCKET_URL, {
       transports: ['websocket'],
       reconnectionAttempts: 10,
@@ -63,11 +81,15 @@ export const useTelemetryStream = () => {
     socket.on('channel:stats', (data: ChannelStatsPayload) => {
       useVehicleStore.getState().updateChannelStats(data);
     });
+    socket.on('leaderboard:update', (data: LeaderboardEntry[]) => {
+      setLeaderboard(data);
+    });
 
     return () => {
+      active = false;
       socket.disconnect();
     };
-  }, []);
+  }, [setLeaderboard]);
 
   return { vehicles, history, isConnected, totalPackets };
 };

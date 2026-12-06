@@ -8,6 +8,10 @@ interface RaceOverlayProps {
 }
 
 const formatSeconds = (seconds: number): string => `${seconds.toFixed(1)} s`;
+const formatLeaderboardProgress = (entry: LeaderboardEntry): string =>
+  entry.checkpointsCompleted === 3
+    ? `FINISHED · ${formatSeconds(entry.totalSeconds)}`
+    : `CP ${entry.checkpointsCompleted ?? 0}/3`;
 
 export const RaceOverlay: React.FC<RaceOverlayProps> = ({
   violations,
@@ -65,7 +69,7 @@ export const RaceOverlay: React.FC<RaceOverlayProps> = ({
           <tr>
             <th scope="col">Rank</th>
             <th scope="col">Vehicle</th>
-            <th scope="col">Time</th>
+            <th scope="col">Progress / Time</th>
             <th scope="col">Penalty</th>
           </tr>
         </thead>
@@ -74,7 +78,7 @@ export const RaceOverlay: React.FC<RaceOverlayProps> = ({
             <tr key={entry.vehicleId}>
               <td>{entry.rank}</td>
               <td>{entry.vehicleId}</td>
-              <td>{formatSeconds(entry.totalSeconds)}</td>
+              <td>{formatLeaderboardProgress(entry)}</td>
               <td>{formatSeconds(entry.penaltySeconds)}</td>
             </tr>
           ))}
