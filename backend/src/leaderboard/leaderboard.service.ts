@@ -1,8 +1,18 @@
-import { Inject, Injectable, NotFoundException } from '@nestjs/common';
-import { DataSource } from 'typeorm';
+import {
+  Inject,
+  Injectable,
+  NotFoundException,
+  OnModuleDestroy,
+  OnModuleInit,
+} from '@nestjs/common';
 import Redis from 'ioredis';
 import { REDIS_CLIENT } from '../redis/redis.module';
 import { PenaltyService } from '../telemetry/penalty.service';
+import {
+  TrackCheckpoint,
+  TrackGeometryService,
+} from '../tracks/track-geometry.service';
+import { TRACK_IMPORT_CHANNEL } from '../tracks/track-import-reset.service';
 
 const TRACK_ID = 1;
 const CHECKPOINT_RADIUS_METERS = 50;
@@ -10,18 +20,6 @@ const DEFAULT_MAX_SPEED_MPS = 40;
 const MAX_SPEED_TOLERANCE_FACTOR = 1.5;
 const LEADERBOARD_KEY = `leaderboard:track:${TRACK_ID}`;
 const LEADERBOARD_RESULTS_KEY = `${LEADERBOARD_KEY}:results`;
-
-interface CheckpointRow {
-  checkpoint_id: string;
-  sequence: number;
-  longitude: number;
-  latitude: number;
-  progress_m: number;
-}
-
-interface ProgressRow {
-  progress_m: number;
-}
 
 interface RaceState {
   lastProcessedTimestamp: number;
@@ -42,28 +40,46 @@ export interface LeaderboardEntry {
 }
 
 @Injectable()
-export class LeaderboardService {
+export class LeaderboardService implements OnModuleInit, OnModuleDestroy {
   private readonly races = new Map<string, RaceState>();
   private readonly processingQueues = new Map<string, Promise<void>>();
-  private checkpointsPromise?: Promise<CheckpointRow[]>;
-  private readonly stageLengthM: number;
+  private checkpointsPromise?: Promise<TrackCheckpoint[]>;
   private readonly maxSpeedMps: number;
+  private readonly importSubscriber: Redis;
+  private stateGeneration = 0;
 
   constructor(
     @Inject(REDIS_CLIENT) private readonly redis: Redis,
-    private readonly dataSource: DataSource,
+    private readonly trackGeometryService: TrackGeometryService,
     private readonly penaltyService: PenaltyService,
   ) {
-    this.stageLengthM = Number(process.env.STAGE_LENGTH_M ?? '6000');
-    if (!Number.isFinite(this.stageLengthM) || this.stageLengthM <= 0) {
-      throw new Error('STAGE_LENGTH_M must be finite and greater than 0');
-    }
     this.maxSpeedMps = Number(
       process.env.MAX_SPEED_MPS ?? DEFAULT_MAX_SPEED_MPS,
     );
     if (!Number.isFinite(this.maxSpeedMps) || this.maxSpeedMps <= 0) {
       throw new Error('MAX_SPEED_MPS must be finite and greater than 0');
     }
+    this.importSubscriber = this.redis.duplicate();
+  }
+
+  async onModuleInit(): Promise<void> {
+    this.importSubscriber.on('message', (channel: string) => {
+      if (channel === TRACK_IMPORT_CHANNEL) this.resetRaceState();
+    });
+    await this.importSubscriber.subscribe(TRACK_IMPORT_CHANNEL);
+  }
+
+  async onModuleDestroy(): Promise<void> {
+    if (this.importSubscriber.status !== 'end') {
+      await this.importSubscriber.quit();
+    }
+  }
+
+  private resetRaceState(): void {
+    this.stateGeneration += 1;
+    this.races.clear();
+    this.processingQueues.clear();
+    this.checkpointsPromise = undefined;
   }
 
   async processPoint(
@@ -72,6 +88,7 @@ export class LeaderboardService {
     latitude: number,
     longitude: number,
   ): Promise<LeaderboardEntry[] | null> {
+    const generation = this.stateGeneration;
     const previous = this.processingQueues.get(vehicleId) ?? Promise.resolve();
     let release!: () => void;
     const current = new Promise<void>((resolve) => {
@@ -82,7 +99,13 @@ export class LeaderboardService {
 
     return previous
       .then(() =>
-        this.processPointInOrder(vehicleId, timestamp, latitude, longitude),
+        this.processPointInOrder(
+          vehicleId,
+          timestamp,
+          latitude,
+          longitude,
+          generation,
+        ),
       )
       .finally(() => {
         release();
@@ -97,7 +120,9 @@ export class LeaderboardService {
     timestamp: number,
     latitude: number,
     longitude: number,
+    generation: number,
   ): Promise<LeaderboardEntry[] | null> {
+    if (generation !== this.stateGeneration) return null;
     let race = this.races.get(vehicleId);
     if (!race) {
       race = {
@@ -118,8 +143,9 @@ export class LeaderboardService {
       this.getCheckpoints(),
       this.getProgressMeters(latitude, longitude),
     ]);
-    const checkpoint = checkpoints[race.nextCheckpointIndex];
-    if (!checkpoint) return null;
+    if (generation !== this.stateGeneration) return null;
+    const nextCheckpoint = checkpoints[race.nextCheckpointIndex];
+    if (!nextCheckpoint) return null;
 
     const previousProgressM = race.previousProgressM;
     const progressDeltaM =
@@ -139,29 +165,43 @@ export class LeaderboardService {
         progressDeltaM !== null &&
         progressDeltaM >= 0 &&
         progressDeltaM <= maximumProgressJumpM);
-    const crossedByProgress =
-      previousProgressM !== null &&
-      progressJumpIsSane &&
-      previousProgressM < checkpoint.progress_m &&
-      checkpoint.progress_m <= currentProgressM;
     const withinRadius = this.pointIsWithinCheckpointRadius(
       { latitude, longitude },
-      checkpoint,
+      nextCheckpoint,
     );
 
     if (!progressJumpIsSane && !withinRadius) return null;
     race.previousProgressM = currentProgressM;
     race.previousProgressTimestamp = timestamp;
-    if (!crossedByProgress && !withinRadius) return null;
+    let lastCrossedCheckpointIndex = withinRadius
+      ? race.nextCheckpointIndex
+      : race.nextCheckpointIndex - 1;
+    if (previousProgressM !== null && progressJumpIsSane) {
+      for (
+        let index = race.nextCheckpointIndex;
+        index < checkpoints.length;
+        index += 1
+      ) {
+        const checkpointProgress = checkpoints[index].progress_m;
+        if (
+          previousProgressM < checkpointProgress &&
+          checkpointProgress <= currentProgressM
+        ) {
+          lastCrossedCheckpointIndex = index;
+        } else if (checkpointProgress > currentProgressM) {
+          break;
+        }
+      }
+    }
+    if (lastCrossedCheckpointIndex < race.nextCheckpointIndex) return null;
 
-    const checkpointIndex = race.nextCheckpointIndex;
-    if (checkpointIndex === 0) {
+    if (race.nextCheckpointIndex === 0) {
       race.startedAt = timestamp;
     } else if (race.startedAt === null) {
       throw new Error(`Race start time missing for ${vehicleId}`);
     }
 
-    const checkpointsCompleted = checkpointIndex + 1;
+    const checkpointsCompleted = lastCrossedCheckpointIndex + 1;
     const elapsedSeconds = (timestamp - race.startedAt) / 1000;
     const penaltySeconds = this.penaltyService.getTotalPenaltySecondsAt(
       vehicleId,
@@ -175,22 +215,19 @@ export class LeaderboardService {
       checkpointsCompleted,
     };
 
-    try {
-      await this.redis.hset(
-        LEADERBOARD_RESULTS_KEY,
-        vehicleId,
-        JSON.stringify(result),
-      );
-      await this.redis.zadd(LEADERBOARD_KEY, checkpointsCompleted, vehicleId);
-    } catch (error) {
-      throw error;
-    }
+    if (generation !== this.stateGeneration) return null;
+    await this.redis.hset(
+      LEADERBOARD_RESULTS_KEY,
+      vehicleId,
+      JSON.stringify(result),
+    );
+    await this.redis.zadd(LEADERBOARD_KEY, checkpointsCompleted, vehicleId);
 
     const ranking = await this.getLeaderboard();
-    if (checkpointIndex === checkpoints.length - 1) {
+    if (lastCrossedCheckpointIndex === checkpoints.length - 1) {
       race.finished = true;
     } else {
-      race.nextCheckpointIndex = checkpointIndex + 1;
+      race.nextCheckpointIndex = lastCrossedCheckpointIndex + 1;
     }
     return ranking;
   }
@@ -228,56 +265,10 @@ export class LeaderboardService {
       .map((entry, index) => ({ ...entry, rank: index + 1 }));
   }
 
-  private getCheckpoints(): Promise<CheckpointRow[]> {
+  private getCheckpoints(): Promise<TrackCheckpoint[]> {
     if (!this.checkpointsPromise) {
-      this.checkpointsPromise = this.dataSource
-        .query<CheckpointRow[]>(
-          `
-            -- Demo stage section, virtual checkpoints, not a real rally stage.
-            WITH track_stage AS (
-              SELECT
-                track.centerline,
-                LEAST(
-                  $2::double precision,
-                  ST_Length(track.centerline::geography, false)
-                ) AS stage_length_m,
-                LEAST(
-                  $2::double precision,
-                  ST_Length(track.centerline::geography, false)
-                ) / NULLIF(
-                  ST_Length(track.centerline::geography, false),
-                  0
-                ) AS stage_fraction
-              FROM tracks AS track
-              WHERE track.id = $1 AND track.centerline IS NOT NULL
-            )
-            SELECT
-              checkpoint.checkpoint_id,
-              checkpoint.sequence,
-              ST_X(
-                ST_LineInterpolatePoint(
-                  track_stage.centerline,
-                  track_stage.stage_fraction * checkpoint.fraction
-                )
-              ) AS longitude,
-              ST_Y(
-                ST_LineInterpolatePoint(
-                  track_stage.centerline,
-                  track_stage.stage_fraction * checkpoint.fraction
-                )
-              ) AS latitude,
-              track_stage.stage_length_m * checkpoint.fraction AS progress_m
-            FROM track_stage
-            CROSS JOIN (
-              VALUES
-                ('START', 0, 0.0::double precision),
-                ('MIDPOINT', 1, 0.5::double precision),
-                ('FINISH', 2, 1.0::double precision)
-            ) AS checkpoint(checkpoint_id, sequence, fraction)
-            ORDER BY checkpoint.sequence
-          `,
-          [TRACK_ID, this.stageLengthM],
-        )
+      this.checkpointsPromise = this.trackGeometryService
+        .getCheckpoints(TRACK_ID)
         .then((checkpoints) => {
           if (checkpoints.length < 2) {
             throw new NotFoundException(
@@ -310,50 +301,16 @@ export class LeaderboardService {
     latitude: number,
     longitude: number,
   ): Promise<number> {
-    const rows = await this.dataSource.query<ProgressRow[]>(
-      `
-        WITH track_stage AS (
-          SELECT
-            track.centerline,
-            LEAST(
-              $2::double precision,
-              ST_Length(track.centerline::geography, false)
-            ) AS stage_length_m,
-            LEAST(
-              $2::double precision,
-              ST_Length(track.centerline::geography, false)
-            ) / NULLIF(
-              ST_Length(track.centerline::geography, false),
-              0
-            ) AS stage_fraction
-          FROM tracks AS track
-          WHERE track.id = $1 AND track.centerline IS NOT NULL
-        ),
-        stage_line AS (
-          SELECT
-            ST_LineSubstring(centerline, 0, stage_fraction) AS centerline,
-            stage_length_m
-          FROM track_stage
-        )
-        SELECT
-          ST_LineLocatePoint(
-            stage_line.centerline,
-            ST_SetSRID(ST_MakePoint($3, $4), 4326)
-          ) * stage_line.stage_length_m AS progress_m
-        FROM stage_line
-      `,
-      [TRACK_ID, this.stageLengthM, longitude, latitude],
+    return this.trackGeometryService.getProgressMeters(
+      TRACK_ID,
+      latitude,
+      longitude,
     );
-    const progressM = Number(rows[0]?.progress_m);
-    if (!Number.isFinite(progressM) || progressM < 0) {
-      throw new Error(`Unable to project telemetry onto track ${TRACK_ID}`);
-    }
-    return progressM;
   }
 
   private pointIsWithinCheckpointRadius(
     currentPoint: { latitude: number; longitude: number },
-    checkpoint: CheckpointRow,
+    checkpoint: TrackCheckpoint,
   ): boolean {
     const earthRadiusMeters = 6_371_000;
     const radians = (degrees: number) => (degrees * Math.PI) / 180;

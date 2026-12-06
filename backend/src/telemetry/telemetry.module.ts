@@ -1,6 +1,7 @@
 import { Module } from '@nestjs/common';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { GeofenceModule } from '../geofence/geofence.module';
+import { TracksModule } from '../tracks/tracks.module';
 import { LeaderboardController } from '../leaderboard/leaderboard.controller';
 import { LeaderboardService } from '../leaderboard/leaderboard.service';
 import { RedisModule } from '../redis/redis.module';
@@ -13,7 +14,12 @@ import { TelemetryService } from './telemetry.service';
 
 @Module({
   controllers: [LeaderboardController, TelemetryController],
-  imports: [GeofenceModule, RedisModule, TypeOrmModule.forFeature([TelemetryEntity])],
+  imports: [
+    GeofenceModule,
+    RedisModule,
+    TracksModule,
+    TypeOrmModule.forFeature([TelemetryEntity]),
+  ],
   providers: [
     TelemetryGateway,
     PenaltyService,

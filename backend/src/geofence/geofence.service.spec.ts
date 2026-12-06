@@ -2,17 +2,41 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { Logger, NotFoundException } from '@nestjs/common';
 import { DataSource } from 'typeorm';
 import { GeofenceService } from './geofence.service';
+import { TrackGeometryService } from '../tracks/track-geometry.service';
+import { TrackImportResetService } from '../tracks/track-import-reset.service';
 
 describe('GeofenceService', () => {
   let service: GeofenceService;
   let query: jest.Mock;
+  let trackGeometryService: { getTrackRoute: jest.Mock };
+  let trackImportResetService: { flushLeaderboardState: jest.Mock };
 
   beforeEach(async () => {
     query = jest.fn();
+    trackGeometryService = {
+      getTrackRoute: jest.fn().mockResolvedValue({
+        id: 1,
+        name: 'Test stage',
+        centerline: { type: 'LineString', coordinates: [] },
+        corridor: { type: 'Polygon', coordinates: [] },
+        boundary: { type: 'Polygon', coordinates: [] },
+        route_length_m: 10,
+        stage_length_m: 10,
+        checkpoints: [],
+      }),
+    };
+    trackImportResetService = {
+      flushLeaderboardState: jest.fn().mockResolvedValue(0),
+    };
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         GeofenceService,
         { provide: DataSource, useValue: { query } },
+        { provide: TrackGeometryService, useValue: trackGeometryService },
+        {
+          provide: TrackImportResetService,
+          useValue: trackImportResetService,
+        },
       ],
     }).compile();
 
@@ -56,6 +80,18 @@ describe('GeofenceService', () => {
 
     expect(query.mock.calls[0][0]).toContain('geofence_polygon_simplified');
     expect(query.mock.calls[0][0]).toContain('ST_SimplifyPreserveTopology');
+    expect(trackImportResetService.flushLeaderboardState).toHaveBeenCalled();
+  });
+
+  it('returns route geometry and generated checkpoint data', async () => {
+    const route = await service.getTrackGeofenceGeoJSON(1);
+
+    expect(trackGeometryService.getTrackRoute).toHaveBeenCalledWith(1);
+    expect(route).toMatchObject({
+      route_length_m: 10,
+      stage_length_m: 10,
+      checkpoints: [],
+    });
   });
 
   it('logs the geofence database round-trip duration', async () => {

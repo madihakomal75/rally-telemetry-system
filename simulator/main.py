@@ -27,21 +27,6 @@ from vehicle import SimulatedVehicle, TelemetryFrame
 OFF_TRACK_START_SECONDS = 15.0
 OFF_TRACK_DURATION_SECONDS = 90.0
 
-SAMPLE_TRACK_GEOJSON = {
-    "type": "Feature",
-    "geometry": {
-        "type": "LineString",
-        "coordinates": [
-            [67.0011, 24.8607, 15.0],
-            [67.0055, 24.8650, 18.0],
-            [67.0120, 24.8620, 22.0],
-            [67.0180, 24.8700, 14.0],
-            [67.0011, 24.8607, 15.0],
-        ],
-    },
-}
-
-
 @dataclass
 class SimulationStats:
     generated: int = 0
@@ -298,9 +283,16 @@ def parse_args() -> argparse.Namespace:
         help="delay between vehicle starts in seconds (default: 10; env: STAGGER_S)",
     )
     # Demo stage section, virtual checkpoints, not a real rally stage.
+    stage_length_setting = os.getenv("STAGE_LENGTH_M")
     parser.add_argument(
-        "--stage-length-m", type=float, default=float(os.getenv("STAGE_LENGTH_M", "6000")),
-        help="stage length in meters (default: 6000; env: STAGE_LENGTH_M)",
+        "--stage-length-m",
+        type=float,
+        default=(
+            float(stage_length_setting)
+            if stage_length_setting not in (None, "")
+            else None
+        ),
+        help="optional stage length in meters (default: full route; env: STAGE_LENGTH_M)",
     )
     parser.add_argument(
         "--backend-url", default=os.getenv("BACKEND_URL", "http://localhost:3000"),
@@ -316,10 +308,17 @@ def parse_args() -> argparse.Namespace:
         default=os.getenv("SCENARIO", "normal"),
         help="simulation scenario (default: normal; use offtrack for a CAR_102 test)",
     )
-    default_track = Path(__file__).resolve().parent / "tracks" / "rally_stage.geojson"
+    default_track = (
+        Path(__file__).resolve().parent / "tracks" / "hub_rally_15km.geojson"
+    )
     parser.add_argument(
-        "--track", type=Path, default=default_track,
-        help="GeoJSON route file (default: simulator/tracks/rally_stage.geojson)",
+        "--track",
+        type=Path,
+        default=default_track,
+        help=(
+            "GeoJSON route file "
+            "(default: simulator/tracks/hub_rally_15km.geojson)"
+        ),
     )
     parser.add_argument(
         "--gateway-lat", type=float, default=None,
@@ -355,7 +354,9 @@ def parse_args() -> argparse.Namespace:
         parser.error("--duration must be greater than 0")
     if not math.isfinite(args.stagger_s) or args.stagger_s < 0:
         parser.error("--stagger-s must be finite and non-negative")
-    if not math.isfinite(args.stage_length_m) or args.stage_length_m <= 0:
+    if args.stage_length_m is not None and (
+        not math.isfinite(args.stage_length_m) or args.stage_length_m <= 0
+    ):
         parser.error("--stage-length-m must be finite and greater than 0")
     return args
 
@@ -854,8 +855,8 @@ def print_summary(
 async def main(args: argparse.Namespace) -> None:
     if args.seed is not None:
         random.seed(args.seed)
-    if not args.track.exists():
-        args.track.write_text(json.dumps(SAMPLE_TRACK_GEOJSON, indent=2), encoding="utf-8")
+    if not args.track.is_file():
+        raise FileNotFoundError(f"Track GeoJSON not found: {args.track}")
 
     gateway = NestJSGatewayClient(server_url=args.backend_url)
     await gateway.start()
@@ -902,7 +903,12 @@ async def main(args: argparse.Namespace) -> None:
         f"distance: {max_route_distance_m:.1f} m | Source: {gateway_source} | "
         f"assumed placement, not a real deployment"
     )
-    effective_stage_length_m = min(args.stage_length_m, vehicles[0].total_length_m)
+    effective_stage_length_m = min(
+        args.stage_length_m
+        if args.stage_length_m is not None
+        else vehicles[0].total_length_m,
+        vehicles[0].total_length_m,
+    )
     print(
         f"[STAGE] Length: {effective_stage_length_m:.1f} m | "
         f"Start stagger: {args.stagger_s:g} s | "

@@ -64,3 +64,13 @@ npm start
 ```
 
 Open the dashboard at <http://localhost:3001>.
+
+## Importing a track
+
+With PostgreSQL/PostGIS and Redis running and database settings in
+`backend/.env`, run `python simulator/load_track_to_db.py` from the repository
+root. The importer defaults to the Hub route; pass
+`--track simulator/tracks/rally_stage.geojson` to select the existing route.
+It replaces the `tracks` table contents, creates both the configured-width
+geography corridor and its 1 m UTM simplification, deletes `leaderboard:*`
+Redis keys, and notifies the backend to clear in-memory race state.

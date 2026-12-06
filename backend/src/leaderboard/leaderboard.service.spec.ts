@@ -1,7 +1,7 @@
 import { Test, TestingModule } from '@nestjs/testing';
-import { DataSource } from 'typeorm';
 import { REDIS_CLIENT } from '../redis/redis.module';
 import { PenaltyService } from '../telemetry/penalty.service';
+import { TrackGeometryService } from '../tracks/track-geometry.service';
 import { LeaderboardService } from './leaderboard.service';
 
 describe('LeaderboardService', () => {
@@ -9,9 +9,18 @@ describe('LeaderboardService', () => {
   let scores: Map<string, number>;
   let results: Map<string, string>;
   let getPenaltySeconds: jest.Mock;
-  let query: jest.Mock;
+  let trackGeometryService: {
+    getCheckpoints: jest.Mock;
+    getProgressMeters: jest.Mock;
+  };
+  let importSubscriber: {
+    on: jest.Mock;
+    subscribe: jest.Mock;
+    quit: jest.Mock;
+    status: string;
+  };
+  let onImportMessage: (channel: string) => void = () => undefined;
   let progressByPosition: Map<string, number>;
-  let originalStageLengthM: string | undefined;
   let originalMaxSpeedMps: string | undefined;
 
   const start = {
@@ -47,9 +56,7 @@ describe('LeaderboardService', () => {
   };
 
   beforeEach(async () => {
-    originalStageLengthM = process.env.STAGE_LENGTH_M;
     originalMaxSpeedMps = process.env.MAX_SPEED_MPS;
-    process.env.STAGE_LENGTH_M = '6000';
     process.env.MAX_SPEED_MPS = '40';
     scores = new Map();
     results = new Map();
@@ -59,21 +66,23 @@ describe('LeaderboardService', () => {
       [positionKey(finish.latitude, finish.longitude), finish.progress_m],
     ]);
     getPenaltySeconds = jest.fn().mockReturnValue(0);
-    query = jest
-      .fn()
-      .mockImplementation((sql: string, parameters: number[]) => {
-        if (sql.includes('ST_LineLocatePoint')) {
-          const [, , longitude, latitude] = parameters;
-          return Promise.resolve([
-            {
-              progress_m: progressByPosition.get(
-                positionKey(latitude, longitude),
-              ),
-            },
-          ]);
-        }
-        return Promise.resolve([start, midpoint, finish]);
-      });
+    trackGeometryService = {
+      getCheckpoints: jest.fn().mockResolvedValue([start, midpoint, finish]),
+      getProgressMeters: jest.fn(
+        (_trackId: number, latitude: number, longitude: number) =>
+          Promise.resolve(
+            progressByPosition.get(positionKey(latitude, longitude)),
+          ),
+      ),
+    };
+    importSubscriber = {
+      on: jest.fn((event: string, listener: (channel: string) => void) => {
+        if (event === 'message') onImportMessage = listener;
+      }),
+      subscribe: jest.fn().mockResolvedValue(1),
+      quit: jest.fn().mockResolvedValue('OK'),
+      status: 'ready',
+    };
 
     const redis = {
       hset: jest.fn(async (_key: string, vehicleId: string, value: string) => {
@@ -97,15 +106,13 @@ describe('LeaderboardService', () => {
         async (_key: string, vehicleId: string) =>
           results.get(vehicleId) ?? null,
       ),
+      duplicate: jest.fn(() => importSubscriber),
     };
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         LeaderboardService,
         { provide: REDIS_CLIENT, useValue: redis },
-        {
-          provide: DataSource,
-          useValue: { query },
-        },
+        { provide: TrackGeometryService, useValue: trackGeometryService },
         {
           provide: PenaltyService,
           useValue: { getTotalPenaltySecondsAt: getPenaltySeconds },
@@ -117,11 +124,6 @@ describe('LeaderboardService', () => {
   });
 
   afterEach(() => {
-    if (originalStageLengthM === undefined) {
-      delete process.env.STAGE_LENGTH_M;
-    } else {
-      process.env.STAGE_LENGTH_M = originalStageLengthM;
-    }
     if (originalMaxSpeedMps === undefined) {
       delete process.env.MAX_SPEED_MPS;
     } else {
@@ -164,7 +166,7 @@ describe('LeaderboardService', () => {
     ]);
   });
 
-  it('uses the shared configured stage length for virtual checkpoint positions', async () => {
+  it('gets route-derived checkpoints from the shared geometry service', async () => {
     await service.processPoint(
       'CAR_101',
       1_000,
@@ -172,15 +174,31 @@ describe('LeaderboardService', () => {
       start.longitude,
     );
 
-    expect(query).toHaveBeenCalledWith(
-      expect.stringContaining(
-        'track_stage.stage_fraction * checkpoint.fraction',
-      ),
-      [1, 6000],
-    );
+    expect(trackGeometryService.getCheckpoints).toHaveBeenCalledWith(1);
   });
 
-  it('projects each point onto the configured stage line', async () => {
+  it('clears cached race state after a track import notification', async () => {
+    await service.onModuleInit();
+    await service.processPoint(
+      'CAR_101',
+      1_000,
+      start.latitude,
+      start.longitude,
+    );
+    onImportMessage('track:imported');
+
+    const ranking = await service.processPoint(
+      'CAR_101',
+      1_000,
+      start.latitude,
+      start.longitude,
+    );
+
+    expect(ranking?.[0].checkpointsCompleted).toBe(1);
+    expect(importSubscriber.subscribe).toHaveBeenCalledWith('track:imported');
+  });
+
+  it('projects telemetry through the shared metric route geometry', async () => {
     await service.processPoint(
       'CAR_101',
       1_000,
@@ -188,9 +206,10 @@ describe('LeaderboardService', () => {
       start.longitude,
     );
 
-    expect(query).toHaveBeenCalledWith(
-      expect.stringContaining('ST_LineLocatePoint'),
-      [1, 6000, start.longitude, start.latitude],
+    expect(trackGeometryService.getProgressMeters).toHaveBeenCalledWith(
+      1,
+      start.latitude,
+      start.longitude,
     );
   });
 
@@ -319,6 +338,36 @@ describe('LeaderboardService', () => {
     );
 
     expect(ranking?.[0].checkpointsCompleted).toBe(2);
+  });
+
+  it('credits multiple checkpoints crossed by one sane packet segment', async () => {
+    const checkpoints = [
+      { ...start, progress_m: 0 },
+      { ...midpoint, checkpoint_id: 'CP1', progress_m: 2000 },
+      { ...midpoint, checkpoint_id: 'CP2', sequence: 2, progress_m: 4000 },
+      { ...finish, sequence: 3, progress_m: 6000 },
+    ];
+    trackGeometryService.getCheckpoints.mockResolvedValue(checkpoints);
+    progressByPosition.set(positionKey(start.latitude, start.longitude), 0);
+    const afterTwoCheckpoints = pointWithProgress(4500, 24.5, 67.5);
+
+    await service.processPoint(
+      'CAR_101',
+      1_000,
+      start.latitude,
+      start.longitude,
+    );
+    const ranking = await service.processPoint(
+      'CAR_101',
+      76_000,
+      afterTwoCheckpoints.latitude,
+      afterTwoCheckpoints.longitude,
+    );
+
+    expect(ranking?.[0]).toMatchObject({
+      vehicleId: 'CAR_101',
+      checkpointsCompleted: 3,
+    });
   });
 
   it('rejects a 3 km progress jump in one second without radius confirmation', async () => {

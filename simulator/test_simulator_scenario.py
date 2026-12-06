@@ -51,10 +51,16 @@ class TestOffTrackScenario(unittest.TestCase):
             self.assertEqual(parse_args().scenario, "offtrack")
 
     def test_duty_cycle_defaults_to_one_percent_and_zero_disables_it(self):
-        with patch.object(sys, "argv", ["main.py"]):
+        with patch.dict(os.environ, {}, clear=True), patch.object(
+            sys, "argv", ["main.py"]
+        ):
             args = parse_args()
             self.assertEqual(args.duty_cycle, 0.01)
-            self.assertEqual(args.stage_length_m, 6000)
+            self.assertIsNone(args.stage_length_m)
+            self.assertEqual(
+                args.track.name,
+                "hub_rally_15km.geojson",
+            )
             self.assertEqual(args.stagger_s, 10)
         with patch.object(sys, "argv", ["main.py", "--duty-cycle", "0"]):
             self.assertEqual(parse_args().duty_cycle, 0)
@@ -66,6 +72,17 @@ class TestOffTrackScenario(unittest.TestCase):
             args = parse_args()
             self.assertEqual(args.stage_length_m, 4500)
             self.assertEqual(args.stagger_s, 3)
+
+    def test_existing_route_can_be_selected_explicitly(self):
+        explicit_track = Path("tracks/rally_stage.geojson")
+        with patch.object(
+            sys,
+            "argv",
+            ["main.py", "--track", str(explicit_track)],
+        ):
+            args = parse_args()
+
+        self.assertEqual(args.track, explicit_track)
 
     def test_pdr_cli_defaults_and_gateway_override(self):
         with patch.dict(os.environ, {}, clear=True), patch.object(sys, "argv", ["main.py"]):

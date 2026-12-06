@@ -2,12 +2,18 @@
 import { Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { DataSource } from 'typeorm';
 import { performance } from 'node:perf_hooks';
+import { TrackGeometryService } from '../tracks/track-geometry.service';
+import { TrackImportResetService } from '../tracks/track-import-reset.service';
 
 @Injectable()
 export class GeofenceService {
   private readonly logger = new Logger(GeofenceService.name);
 
-  constructor(private dataSource: DataSource) {}
+  constructor(
+    private readonly dataSource: DataSource,
+    private readonly trackGeometryService: TrackGeometryService,
+    private readonly trackImportResetService: TrackImportResetService,
+  ) {}
 
   /**
    * Imports a real-world FeatureCollection GeoJSON (even with 3D [lon, lat, ele] coords)
@@ -27,7 +33,14 @@ export class GeofenceService {
       lineFeature.properties?.name || 'Imported Wikiloc Rally Stage';
     // Fallback to 50 meters if corridor_width_meters is missing
     const corridorWidth =
-      Number(lineFeature.properties?.corridor_width_meters) || 50;
+      lineFeature.properties?.corridor_width_meters === undefined
+        ? 50
+        : Number(lineFeature.properties.corridor_width_meters);
+    if (!Number.isFinite(corridorWidth) || corridorWidth <= 0) {
+      throw new Error(
+        'corridor_width_meters must be finite and greater than 0',
+      );
+    }
 
     const geometryString = JSON.stringify(lineFeature.geometry);
 
@@ -88,6 +101,10 @@ export class GeofenceService {
       geometryString,
       corridorWidth,
     ]);
+    if (!result[0]) {
+      throw new Error('Track import did not insert a track');
+    }
+    await this.trackImportResetService.flushLeaderboardState();
     return result[0];
   }
 
@@ -123,16 +140,6 @@ export class GeofenceService {
   }
 
   async getTrackGeofenceGeoJSON(trackId: number) {
-    const query = `
-      SELECT 
-        id, 
-        name, 
-        ST_AsGeoJSON(centerline)::json AS centerline,
-        ST_AsGeoJSON(geofence_polygon_simplified)::json AS boundary
-      FROM tracks
-      WHERE id = $1;
-    `;
-    const result = await this.dataSource.query(query, [trackId]);
-    return result[0];
+    return this.trackGeometryService.getTrackRoute(trackId);
   }
 }
